@@ -20,6 +20,10 @@
 | --- | --- |
 | 推理端点 | `POST https://api.mistral.ai/v1/chat/completions`（OpenAI 兼容，流式 `stream: true`） |
 | 认证头 | `Authorization: Bearer <Vibe API key>` |
+| User-Agent | `mistral-client-python/Mistral-Vibe/3.1.5`——**CLI 自己的 UA**，盖在 SDK 的 UA 之上（见下） |
+| Accept-Encoding | `gzip, deflate, br`——CLI 的 httpx2 客户端带上 brotli 依赖后 advertises 的三个编码，**不含 zstd** |
+| x-affinity | 会话 id——CLI 的 `LocalRuntimeAdapterConfig.request_headers()` 加上的缓存亲和头 |
+| 请求体 `metadata` | CLI 的 `TelemetryRequestMetadata`：`call_source`、`host_kind`、`session_id`、`call_type`、`version`、`os`…——**`call_source` 是计量归属的开关** |
 | key 的来源 | `chat.mistral.ai/code/extensions`（Console → Code → Vibe CLI），类型为 **Vibe**，与 Studio key 分开管理、单独计量 |
 | 其他地址 | `https://console.mistral.ai/api/vibe/whoami`（返回租户的 `vibe_base` / `api_base`）、`https://chat.mistral.ai/api/v1/code/managed-config`（企业管控配置） |
 
@@ -27,6 +31,10 @@
 
 - `vibe/core/config/_defaults.py`：`DEFAULT_MISTRAL_API_BASE = "https://api.mistral.ai/v1"`、`DEFAULT_VIBE_BASE_URL = "https://chat.mistral.ai"`
 - `harness/runtimes/python/python/mistralai_vibe_local_harness/vibe/adapters/mistral.py`：`execute_mistral_completion()` 用官方 `mistralai` SDK 的 `client.chat.stream_async(...)` 发请求，`server_url` 由 `api_base` 推导
+- `vibe/utils/http.py`：`get_user_agent()` 生成 `mistral-client-python/Mistral-Vibe/<version>`，`with_user_agent()` 把它放进 provider 路由的 `extra_headers`，adapter 再作为 `http_headers` 交给 SDK——SDK 最后应用它，所以盖过 SDK 自己的 UA
+- `vibe/app_server/_completion_attribution.py` + `vibe/core/telemetry/build_metadata.py`：每次 completion 都带 `metadata`（`TelemetryRequestMetadata`），固定字段 `call_source: "vibe_code"`、`host_kind: "local"`，其余（`os`/`arch`/`version`/`session_id`/`call_type`…）随客户端变化
+- `harness/.../vibe/_runtime_config.py` `request_headers()`：有会话 id 时加 `x-affinity`；`vibe/utils/http.py` 的 httpx2 客户端默认 `Accept: */*`、`Accept-Encoding` 按可用解码器生成（CLI 依赖 brotli，不含 Python 3.14 的 zstd）
+- `mistralai/client/basesdk.py`（SDK）+ `utils/serializers.py`：body 用 `json.dumps(..., separators=(",", ":"))`，非 ASCII 转 `\uXXXX`，字段顺序由 SDK 的 pydantic 模型决定（不是调用方塞进 dict 的顺序）
 - `pyproject.toml`：CLI 固定依赖 `mistralai==3.5.0`
 
 ### 请求长什么样
@@ -36,7 +44,9 @@ CLI 实际发出的请求（抓包等价物）：
 ```http
 POST https://api.mistral.ai/v1/chat/completions
 Authorization: Bearer <Vibe key>
-User-Agent: speakeasy-sdk/python 3.5.0 2.935.1 1.0.0 mistralai
+User-Agent: mistral-client-python/Mistral-Vibe/3.1.5
+Accept-Encoding: gzip, deflate, br
+x-affinity: <session id>            # 有会话 id 时
 Content-Type: application/json
 Accept: text/event-stream        # 流式时
 ```
@@ -50,14 +60,18 @@ Accept: text/event-stream        # 流式时
   "tools": [{"type": "function", "function": {"name": "...", "parameters": {...}}}],
   "parallel_tool_calls": true,
   "reasoning_effort": "medium",
+  "metadata": {"agent_entrypoint": "cli", "agent_version": "3.1.5", "client_name": "vibe", "client_version": "3.1.5", "os": "darwin", "arch": "arm64", "os_version": "27.2.1", "version": "3.1.5", "terminal_emulator": "unknown", "session_id": "…", "user_plan": "Pro", "call_type": "main_call", "call_source": "vibe_code", "host_kind": "local", "message_id": "…"},
   "stream": true
 }
 ```
 
 要点：
 
-- **User-Agent 是 `mistralai` Python SDK（Speakeasy 生成）的 UA**：`speakeasy-sdk/python 3.5.0 2.935.1 1.0.0 mistralai`（版本号随 SDK 升级，见 `mistralai/client/_version.py`）。除此之外 SDK 不发任何自定义头。
-- 请求体就是标准 OpenAI chat completions；`reasoning_effort` 只对会推理的模型发；Mistral 拒绝 greedy sampling 带 `top_p`，所以 CLI 有温度时才带 `top_p`。
+- **User-Agent 是 CLI 自己的 `mistral-client-python/Mistral-Vibe/<version>`**，不是 `mistralai` SDK（Speakeasy 生成）的 `speakeasy-sdk/python 3.5.0 …`：CLI 用自己的 httpx client 包住 SDK，并把自家 UA 作为 `http_headers` 传进去。可用环境变量/插件选项覆盖，CLI 升级时跟着改。
+- **请求体带 CLI 的完整 `metadata`**：CLI 把每次 completion 的归属信息（telemetry）放在 body 的 `metadata` 里，`call_source` 是 Mistral 把用量记到 Vibe 额度的依据（见下文实测），其余字段让请求读起来就是 CLI 发的；
+- **头只有 CLI 会发的那几个**：剥离 agent 的所有头，只按 CLI 的 httpx2 补 `accept-encoding`，按运行时配置补 `x-affinity`；
+- **body 按 SDK 的字段顺序、Python 的编码写**：`json.dumps` 的紧凑分隔符和 `\uXXXX`，所以抓包连字节形态都接近；
+- 请求体就是标准 OpenAI chat completions；`reasoning_effort` 只对会推理的模型发；Mistral 拒绝 greedy sampling 带 `top_p`，所以 CLI 有温度时才带 `top_p`。CLI 从不发 `stream_options`（Mistral 默认在最后一个 chunk 带 usage），插件也会删掉它。
 - 响应是标准 OpenAI SSE（`choices[0].delta.content` 可能是字符串，也可能是 `[{type:"text"}]` / `[{type:"thinking"}]` 分片数组；usage 在最后一个 chunk）。
 
 ### CLI 实际请求的模型名：`mistral-vibe-cli-*`
@@ -72,7 +86,7 @@ Accept: text/event-stream        # 流式时
 
 模型目录原文（节选）：`{"id":"mistral-medium-latest","label":"Mistral Medium 3.5","aliases":["mistral-medium","mistral-medium-3.5","mistral-vibe-cli-latest"],"max_context_length":262144,...}`。
 
-**这很可能是计量归属的真正开关**：Mistral 的 Vibe 表面按模型名路由（目录里还有 `zai-glm-5-3-flash-vibe-free` 这种 Vibe 专属变体），所以代理默认优先使用 `mistral-vibe-cli-*` 系列名字，其次才是通用模型名。
+线报模型名决定的是**限流档**（`mistral-vibe-cli-latest` 回 `x-ratelimit-limit-*` 2000 req/min、1M tokens/min，通用模型名回 1333 req/min、10M tokens/min），**不决定计量归属**（实测两种模型名在没有 `metadata.call_source` 时都记 API 池，见下文）。代理默认仍优先使用 `mistral-vibe-cli-*` 系列名字，与 CLI 的线报一致。
 
 ### Vibe 表面目录全貌（实测 6 条）
 
@@ -101,11 +115,66 @@ Accept: text/event-stream        # 流式时
 
 1. 同一个端点 `https://api.mistral.ai/v1/chat/completions`；
 2. 同一个 Vibe key（Bearer）；
-3. 同一个 User-Agent（`speakeasy-sdk/python 3.5.0 …`，可用环境变量/插件选项覆盖，SDK 升级时跟着改）；
-4. **优先使用 Vibe 表面的模型名**（`mistral-vibe-cli-latest` 等），这是 CLI 真正发上去的线报名；
-5. **只透传 `content-type` 和 `accept`**，其余客户端头全部剥掉（`user-agent`、`x-stainless-*`、`x-title`、`origin`、`referer`、`anthropic-*`、`x-api-key`、cookie……）， Mistral 看不到前端是哪个 harness。
+3. 同一个 User-Agent（`mistral-client-python/Mistral-Vibe/<version>`，可用环境变量/插件选项覆盖，CLI 升级时跟着改）；
+4. **请求体带 CLI 的完整归属标记**（`metadata.call_source` 等，见下节实测：`call_source` 是计量归属的开关）；
+5. 优先使用 Vibe 表面的模型名（`mistral-vibe-cli-latest` 等），这是 CLI 真正发上去的线报名；
+6. **只发 CLI 会发的头**：透传 `content-type` 和 `accept`，补 `accept-encoding: gzip, deflate, br` 和会话的 `x-affinity`，其余客户端头（user-agent、x-stainless-*、x-title、origin、referer、anthropic-*、x-api-key、cookie……）全部剥掉；
+7. **body 按 SDK 字段顺序和 Python 编码重写**：删 `stream_options`，有 tools 时补 `parallel_tool_calls: true`，非 ASCII 转 `\uXXXX`。
 
-### 关键实测：计量归属由 key 类型决定，不是客户端指纹
+### 和 CLI 对齐到什么程度（以及不能对齐什么）
+
+插件现在会在 magpie 网关的 `fetch` 层和独立反代里统一把请求变成上面的 CLI 形态。实测经 magpie 网关到 mock 上游的字节：
+
+```http
+POST /v1/chat/completions
+accept: text/event-stream
+accept-encoding: gzip, deflate, br
+content-type: application/json
+user-agent: mistral-client-python/Mistral-Vibe/3.1.5
+x-affinity: 01a1e865-62ad-70e0-96bc-ae4d6761bf26
+```
+
+```json
+{"model":"deepseek-v4-1-flash-1017","messages":[…],"max_tokens":8,"stream":true,"metadata":{"agent_entrypoint":"cli","agent_version":"3.1.5","client_name":"vibe","client_version":"3.1.5","os":"darwin","arch":"arm64","os_version":"27.2.1","version":"3.1.5","terminal_emulator":"unknown","session_id":"01a1e865-…","user_plan":"Pro","call_type":"main_call","call_source":"vibe_code","host_kind":"local","message_id":"…"}}
+```
+
+`session_id` 来自网关传下来的会话头（`x-magpie-session` / `x-session-affinity` / `x-session-id` …）；没有时用对话首条用户消息派生一个稳定的 UUID，于是同一对话后续轮次共用同一 id（CLI 也是一轮会话一个 id）。`message_id` 是当前轮用户消息的 id；一旦上一消息是 tool 结果，`call_type` 变为 `secondary_call`（CLI `request_call_type` 的规则）。`user_plan` 从登录时 whoami 的 `plan_type` / `plan_name` 映射成 CLI 的标签（`INDIVIDUAL` → `Pro`）。`terminal_emulator` 从环境变量按 TUI 的逻辑读（`TERM_PROGRAM`、`WT_SESSION`、`GHOSTTY_RESOURCES_DIR` 等），识别不了就填 `unknown`。
+
+**这套对齐是协议层/请求体层的，不是万能的，不能承诺“不会被封号”**：
+
+- **TLS/JA3/JA4 指纹、HTTP/2 帧和头顺序**由 Bun/Node 的运行时决定，插件改不了；Python httpx2 与 BoringSSL 的指纹并不相同。
+- **CLI 的遥测旁路**没有复刻：CLI 还会往 `https://api.mistral.ai/v1/datalake/events` 发 `vibe.request_sent` 等事件（`enable_telemetry` 默认为 true，fire-and-forget）。这里只模拟了 completion 请求本身，没有伪造事件流；伪造事件的字段（字符数、消息数、附件数）很难与真实对话一致，不一致反而更可疑。
+- **system prompt、工具定义、thinking 回放、请求节奏**是 agent（Pi/Claude/Codex）的，不是 CLI 的；这些在请求内容里，插件不改写。
+- `session_id` / `message_id` 在网关没给会话头时是从消息内容派生的，不是 CLI 的随机 UUID；形态一致但不是同一个 id 空间。
+
+如果只想保留“记 Vibe 池”的最小改动，把插件选项设成 `{"fidelity": false}`（独立反代是 `VIBE_FIDELITY=0`），就只注入 `metadata.call_source` / `host_kind`，不做其他改写。
+
+### 关键实测：Vibe key 记哪个池，由请求体的 `metadata.call_source` 决定
+
+用同一个付费 Vibe key（`plan_type: CHAT`，INDIVIDUAL），每次请求前后读 `/v1/billing/budget`，看哪条池动（2026-11-30）：
+
+| 请求 | Vibe 池（€255） | API 池（€25.5） |
+| --- | --- | --- |
+| 代理原指纹（SDK UA + `deepseek-v4-1-flash-1017`，无 metadata） | 不动 | **+€0.000634** |
+| 同上，模型名 `mistral-vibe-cli-latest` | 不动 | **+€0.004079** |
+| CLI 的 UA（`mistral-client-python/Mistral-Vibe/3.1.5`），无 metadata | 不动 | **+€0.000283** |
+| CLI UA + `metadata: {}` | 不动 | **+€0.000286** |
+| CLI UA + `metadata: {"foo":"bar"}` | 不动 | **+€0.00022** |
+| CLI UA + `metadata: {"host_kind":"local"}` | 不动 | **+€0.00022** |
+| CLI UA + `metadata: {"call_source":"vibe_code"}` | **+€0.00022** | 不动 |
+| CLI UA + `metadata: {"call_source":"other"}` | **+€0.000219** | 不动 |
+| 空 UA + CLI 完整 metadata | **+€0.000278** | 不动 |
+| 流式 + CLI UA + CLI 完整 metadata | **+€0.000284** | 不动 |
+
+结论：
+
+- **key 类型是必要条件**：API key 无论指纹多像 CLI 都记 API 池（下文的对照实验仍然成立），所以必须接入 Vibe key；
+- **在 Vibe key 上，决定记哪个池的是请求体里有没有 `metadata.call_source` 这个键**（值不校验），UA 和模型名都改不了归属；
+- 这与 CLI 源码一致：CLI 的每次 completion 都带 `TelemetryRequestMetadata`（`call_source: "vibe_code"`），Mistral 的 Vibe 请求集市（request marts）就靠它归属。
+
+2026-11 早些时候的实测（经代理后 `vibe_budget` 上涨、`api_budget` 不动）当时成立，是因为 Mistral 尚未对这条规则分流；2026-12-01 政策生效前后规则已经落地，代理必须带上 `metadata.call_source`。live 测试 `a completion through the plugin is billed to the key's own allowance pool` 把这张表做成了回归：读池 → 经插件的 loader fetch 发一次 → 再读池，断言 Vibe key 记 Vibe 池、API 池不动。
+
+### key 类型：哪些 key 能拿到 Vibe 额度
 
 用三种 key 交叉实测（2026-11，同账户）：
 
@@ -115,19 +184,19 @@ Accept: text/event-stream        # 流式时
 | Vibe key（免费） | `CHAT` | 仅 `*-vibe-free` 变体（完整版 403 `tier_not_allowed`） | **Vibe 池** |
 | API key（非 Vibe） | `API` | 完整目录，但 `*-vibe-free` 反而 403 | **API 池** |
 
-决定性的对照实验：拿 API key 用**完整的 Vibe CLI 指纹**（同 UA + `mistral-vibe-cli-latest` 模型名）发 3 个请求——
+决定性的对照实验（2026-11）：拿 API key 用**完整的 Vibe CLI 指纹**（同 UA + `mistral-vibe-cli-latest` 模型名；当时还没发现 `metadata`）发 3 个请求——
 
 - Vibe 池（$300）：**$0 变化**
 - API 池（$30）：**+$0.0073**（与按 CLI 公式算出的成本一致）
 
-**结论：反代能让任何 key 在功能上跑通（端点 / UA / 模型名全部接受），但"用量记 Vibe 额度"这个好处只有 Vibe 类型 key 能拿到**——Mistral 按 key 类型分流，UA 和模型名改不了归属。所以本项目的正确用法是**接入 Vibe key**（chat.mistral.ai/code/extensions 创建的那种）；API key 接进来功能正常，但计费上没有收益。
+**结论：反代能让任何 key 在功能上跑通（端点 / UA / 模型名 / metadata 全部接受），但"用量记 Vibe 额度"这个好处只有 Vibe 类型 key 能拿到**——Mistral 先按 key 类型分流（帮工单的说法与上面的实验一致），Vibe key 再按请求体的归属标记分流。所以本项目的正确用法是**接入 Vibe key**（chat.mistral.ai/code/extensions 创建的那种）；API key 接进来功能正常，但计费上没有收益。
 
 实测补充（2026-11，真实 Vibe key）：
 
-- 三种组合（Vibe UA + vibe-cli 模型 / Claude UA + vibe-cli 模型 / 无 UA + 通用模型）都返回 200，限流头一致（1M tokens/min、2000 req/min，即 Vibe 套餐级限额，跟着 key 走）；
-- `console.mistral.ai/api/vibe/whoami` 用该 key 可查（返回 `plan_type`、`api_base`、`vibe_base`）；其余用量端点（`/api/vibe/usage` 等）是 dashboard 会话鉴权，API key 拿不到——所以插件的 usage 钩子默认不查；
-- 代理全链路（OpenAI 流式、Anthropic `/v1/messages`、`mistral-vibe-cli-latest` 模型）实测通过。
-- **计量归属已实锤**：经代理发请求后，`/v1/billing/budget` 里 `vibe_budget` 的百分比上涨幅度与本地按 CLI 公式算出的成本**分毫不差**（$0.000954），`api_budget` 一动不动——代理流量全部计入 Vibe 额度。
+- 三种组合（Vibe UA + vibe-cli 模型 / Claude UA + vibe-cli 模型 / 无 UA + 通用模型）都返回 200，限流头跟着 key 和模型名走；
+- `console.mistral.ai/api/vibe/whoami` 用该 key 可查（返回 `plan_type`、`api_base`、`vibe_base`；付费账户的 `api_base` 就是 `https://api.mistral.ai`）；其余用量端点（`/api/vibe/usage` 等）是 dashboard 会话鉴权，API key 拿不到——所以插件的 usage 钩子默认不查；
+- 代理全链路（OpenAI 流式、Anthropic `/v1/messages`、`mistral-vibe-cli-latest` 模型）实测通过；
+- magpie 网关确实经由插件的 loader `fetch` 转发（mock 上游抓到的 UA 是插件设置的），`init.body` 是 JSON 字符串、`stream: true`——插件就是在这一步把 `metadata` 写进去的。
 
 ---
 
@@ -217,14 +286,17 @@ magpie provider test mistral-vibe
 | 选项 | 说明 |
 | --- | --- |
 | `upstreamBase` | 覆盖上游，默认 `https://api.mistral.ai/v1`（区域端点如 `https://api.eu.mistral.ai/v1`） |
-| `userAgent` | 覆盖伪装的 User-Agent |
+| `consoleBase` | 覆盖 whoami 地址，默认 `https://console.mistral.ai`（`plan_type` 决定 key 类型、plan 标签） |
+| `userAgent` | 覆盖伪装的 User-Agent（默认 CLI 的 `mistral-client-python/Mistral-Vibe/3.1.5`） |
 | `extraHeaders` | 额外上游头，如 `{"origin": "https://chat.mistral.ai"}` |
 | `usageUrl` | 可选用量查询地址，返回 `{plan, used, limit}`；Mistral 没有公开的按 key 用量 API，默认不查 |
 | `keyPreference` | 路由偏好：`"vibe"`（默认，Vibe key 优先）/ `"api"`（API key 优先）/ `"quota"`（按各自额度余额均衡） |
+| `fidelity` | `false` 时只注入最小归属标记（`metadata.call_source` / `host_kind`），不做 CLI 完整形态改写；默认 `true` |
+| `clientName` / `clientVersion` / `terminalEmulator` | 覆盖 `metadata` 里的 `client_name` / `client_version` / `terminal_emulator`（默认 `vibe` / `3.1.5` / 从环境变量识别，识别不了填 `unknown`） |
 
 ## Key 类型识别与路由策略
 
-Mistral 有两种 key（同一账户下两条额度池）：**Vibe key**（`chat.mistral.ai/code/extensions` 创建，whoami 报 `plan_type: CHAT`，用量记 **Vibe 池**）和 **API key**（Console 创建，`plan_type: API`，用量记 **API 池**）。计量归属由 key 类型决定，客户端指纹改不了（已实测）。
+Mistral 有两种 key（同一账户下两条额度池）：**Vibe key**（`chat.mistral.ai/code/extensions` 创建，whoami 报 `plan_type: CHAT`，带上 CLI 归属标记的用量记 **Vibe 池**）和 **API key**（Console 创建，`plan_type: API`，用量记 **API 池**）。key 类型是第一道门（API key 拿不到 Vibe 额度，已实测）；Vibe key 上记哪个池由请求体的 `metadata.call_source` 决定（见前文）。
 
 插件因此：
 
@@ -290,7 +362,10 @@ MISTRAL_API_KEY=你的Vibekey node src/server.mjs
 | `MISTRAL_API_KEY`（或 `VIBE_API_KEY`） | 无 | Vibe key；不配则要求客户端自带 key |
 | `ALLOW_CLIENT_KEY` | 关 | 置 `1` 时优先用客户端自己的 Bearer token（多租户） |
 | `MISTRAL_UPSTREAM_BASE` | `https://api.mistral.ai/v1` | 上游地址 |
-| `VIBE_USER_AGENT` | `speakeasy-sdk/python 3.5.0 2.935.1 1.0.0 mistralai` | 伪装的 UA |
+| `MISTRAL_CONSOLE_BASE` | `https://console.mistral.ai` | whoami 地址，用来取 plan 标签 |
+| `VIBE_USER_AGENT` | `mistral-client-python/Mistral-Vibe/3.1.5` | 伪装的 UA（Vibe CLI 自己的） |
+| `VIBE_FIDELITY` | 开 | `0` / `false` / `no` / `off` 时只注入最小归属标记，不做 CLI 完整形态改写 |
+| `VIBE_CLIENT_NAME` / `VIBE_CLIENT_VERSION` / `VIBE_TERMINAL_EMULATOR` | `vibe` / `3.1.5` / 环境识别 | 覆盖 `metadata` 里的客户端标识 |
 | `VIBE_EXTRA_HEADERS` | 无 | JSON，额外上游头 |
 | `MODEL_MAP` | 无 | JSON，模型别名，如 `{"fast":"mistral-small-latest"}` |
 | `QUIET` | 关 | 置 `1` 关闭请求日志 |
@@ -326,10 +401,10 @@ MISTRAL_API_KEY=mstrl_… node --test test/live.test.mjs   # 线上回归（真�
 
 覆盖内容：
 
-- **单元/契约**：头改写、Anthropic ⇄ OpenAI 双向转换（tool_use / thinking / 缓存字段）、SSE 编解码、计费端点与成本公式（CLI 同款）、包与插件契约（`package.json` 字段、发现关键词、防 key 泄漏扫描）、目录与价格表一致性
-- **全链路模拟**（`test/integration.test.mjs`）：一个 mock Mistral 上跑完登录（含 key 类型识别）→ 供应商声明 → 模型目录 → loader fetch（普通/流式/工具调用，校验 Vibe 指纹）→ usage 读数，无需 key 和网络
-- **端到端**（mock 上游）：流式/非流式透传、错误透传、模型别名、`/usage` 统计聚合
-- **线上回归**（`test/live.test.mjs`，需 key）：模型列表、Vibe 表面模型名、工具调用、流式、自动缓存命中、billing 双池、插件 usage 钩子读真实数据、客户端指纹防漂移
+- **单元/契约**：头改写（`accept-encoding`、UA、`x-affinity`）、请求体 CLI 形态（`TelemetryRequestMetadata` 字段与顺序、保留客户端 metadata、`stream_options` 删除、`parallel_tool_calls`、SDK 字段顺序、Python 风格 JSON、会话/message id 派生）、Anthropic ⇄ OpenAI 双向转换（tool_use / thinking / 缓存字段）、SSE 编解码、计费端点与成本公式（CLI 同款）、包与插件契约、目录与价格表一致性
+- **全链路模拟**（`test/integration.test.mjs`）：一个 mock Mistral 上跑完登录（含 key 类型识别）→ 供应商声明 → 模型目录 → loader fetch（普通/流式/工具调用，校验 Vibe 指纹、完整 metadata、会话 id 与 `x-affinity`、`accept-encoding`，含 Request 对象 / 字节 / 流式 body 各种形状）→ usage 读数，无需 key 和网络
+- **端到端**（mock 上游）：流式/非流式透传、错误透传、模型别名、`/usage` 统计聚合、反代的 CLI 形态改写与会话亲和头
+- **线上回归**（`test/live.test.mjs`，需 key）：模型列表、Vibe 表面模型名、工具调用、流式、自动缓存命中、billing 双池、插件 usage 钩子读真实数据、客户端指纹防漂移，以及**经插件发一次请求后记的是该 key 自己的额度池**（读池→请求→再读池）
 
 ### CI（GitHub Actions）
 
@@ -337,7 +412,7 @@ MISTRAL_API_KEY=mstrl_… node --test test/live.test.mjs   # 线上回归（真�
 
 ## 风险与限制
 
-- **这是指纹伪装，不是官方通道。** Mistral 随时可以改判定逻辑（比如要求 SDK 签名、TLS 指纹、额外的 vibe 专属头）。UA 可配置就是为了跟随官方 SDK 版本变化；如果失效，先检查 `mistralai` SDK 的 `_version.py` 更新 `VIBE_USER_AGENT`。
+- **这是指纹伪装，不是官方通道。** Mistral 随时可以改判定逻辑（比如要求 TLS/JA3 指纹、遥测事件、SDK 签名、额外的 vibe 专属头）。`fidelity` 只在协议能表达的范围内对齐：头、body 字段与顺序、编码、会话归属；它**不能保证不被风控**。升级时对照 `mistralai/mistral-vibe` 的 `vibe/__init__.py`（版本）、`vibe/utils/http.py`（UA）、`vibe/core/telemetry/types.py`（metadata 字段）、`harness/.../vibe/_runtime_config.py`（`x-affinity`）更新代码。
 - Vibe key 的额度、限流由 Mistral 侧控制；超出套餐后表现（PAYG 或停用）取决于你自己的账单设置。
 - 反代看得见全部流量，只建议跑在本地或你信任的机器上；不要把代理端口暴露到公网。
 - 本项目与 Mistral 无关联，使用请自行评估是否违反其服务条款。
@@ -346,7 +421,7 @@ MISTRAL_API_KEY=mstrl_… node --test test/live.test.mjs   # 线上回归（真�
 
 ```
 index.mjs          magpie/OpenCode 插件入口（provider + auth + loader fetch + usage）
-src/core.mjs       上游指纹逻辑（头改写、key 解析、模型目录、价格表、计费查询、用量累计）
+src/core.mjs       上游指纹逻辑（头改写、请求体归属标记、key 解析、模型目录、价格表、计费查询、用量累计）
 src/anthropic.mjs  Anthropic ⇄ OpenAI 协议转换 + SSE 编解码（含缓存字段映射）
 src/server.mjs     独立反代服务器（/v1/chat/completions、/v1/messages、/usage）
 test/              node:test 用例

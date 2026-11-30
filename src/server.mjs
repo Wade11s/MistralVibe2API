@@ -34,12 +34,19 @@ import {
   emptyUsageRecord,
   extractUsage,
   fetchBilling,
+  identifyKey,
   loadConfig,
   mapModel,
   MODEL_PRICES,
   MODELS,
+  pythonJsonStringify,
+  requestIdentity,
   resolveApiKey,
   sanitizeHeaders,
+  sessionIdFromHeaders,
+  terminalEmulatorFromEnv,
+  userPlanLabel,
+  withVibeAttribution,
 } from "./core.mjs";
 
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
@@ -210,8 +217,10 @@ async function handleChatCompletions(req, res, config, stats) {
   const body = await readJsonBody(req);
   if (!body.model) return sendOpenAIError(res, 400, "missing model");
   body.model = mapModel(body.model, config.modelMap);
+  // the CLI's shape: its attribution on the body (what bills the Vibe
+  // allowance), its field order and encoding, and the session as x-affinity
+  const { payload, sessionId } = await config.shaper(req, body);
 
-  const payload = JSON.stringify(body);
   const upstream = await fetch(`${config.upstreamBase}/chat/completions`, {
     method: "POST",
     headers: sanitizeHeaders(req.headers, {
@@ -219,6 +228,7 @@ async function handleChatCompletions(req, res, config, stats) {
       userAgent: config.userAgent,
       extraHeaders: config.extraHeaders,
       body: payload,
+      affinity: sessionId,
     }),
     body: payload,
   });
@@ -252,7 +262,7 @@ async function handleAnthropicMessages(req, res, config, stats) {
 
   const openAI = anthropicRequestToOpenAI(body);
   openAI.model = mapModel(openAI.model, config.modelMap);
-  const payload = JSON.stringify(openAI);
+  const { payload, sessionId } = await config.shaper(req, openAI);
 
   const upstream = await fetch(`${config.upstreamBase}/chat/completions`, {
     method: "POST",
@@ -261,6 +271,7 @@ async function handleAnthropicMessages(req, res, config, stats) {
       userAgent: config.userAgent,
       extraHeaders: config.extraHeaders,
       body: payload,
+      affinity: sessionId,
     }),
     body: payload,
   });
@@ -331,8 +342,38 @@ function handleCountTokens(req, res, body) {
 
 /* ------------------------------ server ---------------------------- */
 
+/**
+ * Puts a parsed chat body into the Vibe CLI's shape for this proxy's
+ * config, and names the session it belongs to: the one the client sent a
+ * session header for, else the conversation's own. The user's plan label is
+ * read once from whoami when a key is configured (best effort).
+ */
+function createShaper(config) {
+  let userPlanPromise = null;
+  const userPlan = () => {
+    if (!config.apiKey) return Promise.resolve(null);
+    userPlanPromise ??= identifyKey(config.apiKey, config)
+      .then((info) => userPlanLabel(info.planType, info.planName))
+      .catch(() => null);
+    return userPlanPromise;
+  };
+  return async function shaper(req, body) {
+    const identity = requestIdentity(body.messages, sessionIdFromHeaders(req.headers));
+    const reshaped = withVibeAttribution(body, {
+      fidelity: config.fidelity,
+      userPlan: await userPlan(),
+      clientName: config.clientName,
+      clientVersion: config.clientVersion,
+      terminalEmulator: config.terminalEmulator ?? terminalEmulatorFromEnv(),
+      identity,
+    });
+    return { payload: pythonJsonStringify(reshaped), sessionId: identity.sessionId };
+  };
+}
+
 export function createProxyServer(config) {
   const stats = createStats();
+  config.shaper = createShaper(config);
   const server = http.createServer(async (req, res) => {
     const started = Date.now();
     const url = new URL(req.url ?? "/", "http://localhost");

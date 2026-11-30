@@ -3,7 +3,7 @@ import { test } from "node:test";
 import http from "node:http";
 
 import plugin from "../index.mjs";
-import { VIBE_SDK_USER_AGENT } from "../src/core.mjs";
+import { DEFAULT_USER_AGENT } from "../src/core.mjs";
 
 const mockClient = {
   auth: { set: async () => {}, remove: async () => {} },
@@ -73,11 +73,156 @@ test("loader returns a fetch that rewrites the request fingerprint", async () =>
     assert.equal(response.status, 200);
     assert.equal(seen.length, 1);
     assert.equal(seen[0].headers.authorization, "Bearer vibe-key");
-    assert.equal(seen[0].headers["user-agent"], VIBE_SDK_USER_AGENT);
+    assert.equal(seen[0].headers["user-agent"], DEFAULT_USER_AGENT);
     assert.equal(seen[0].headers["x-title"], undefined);
     assert.equal(seen[0].headers.accept, "text/event-stream");
     assert.equal(seen[0].url, "/v1/chat/completions");
     assert.equal(JSON.parse(seen[0].body).model, "mistral-medium-latest");
+    assert.equal(JSON.parse(seen[0].body).metadata.call_source, "vibe_code");
+  } finally {
+    upstream.close();
+  }
+});
+
+test("fidelity=false leaves the minimal attribution, for the Vibe pool only", async () => {
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      seen.push(Buffer.concat(chunks).toString("utf8"));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${upstream.address().port}/v1`;
+  try {
+    const hooks = await plugin.server({ client: mockClient }, { upstreamBase: base, fidelity: false });
+    const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "vibe-key" }));
+    await loaded.fetch(`${base}/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "m", messages: [], stream_options: { include_usage: true } }),
+    });
+    const sent = JSON.parse(seen[0]);
+    assert.deepEqual(sent.metadata, { call_source: "vibe_code", host_kind: "local" });
+    assert.equal("stream_options" in sent, true, "nothing else is rewritten");
+  } finally {
+    upstream.close();
+  }
+});
+
+test("loader attributes every body shape magpie may hand over", async () => {
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      seen.push({
+        method: req.method,
+        url: req.url,
+        headers: { ...req.headers },
+        body: Buffer.concat(chunks).toString("utf8"),
+      });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${upstream.address().port}/v1`;
+
+  try {
+    const hooks = await plugin.server({ client: mockClient }, { upstreamBase: base });
+    const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "vibe-key" }));
+    const chat = `${base}/chat/completions`;
+    const payload = JSON.stringify({ model: "mistral-medium-latest", messages: [] });
+    const json = { "content-type": "application/json" };
+
+    const replies = await Promise.all([
+      // a Request carrying its own body, with no init at all
+      loaded.fetch(new Request(chat, { method: "POST", headers: json, body: payload })),
+      // the usual shape: url + init with a string body
+      loaded.fetch(chat, { method: "POST", headers: json, body: payload }),
+      // bytes (a Buffer, or any ArrayBuffer view)
+      loaded.fetch(chat, { method: "POST", headers: json, body: Buffer.from(payload) }),
+      loaded.fetch(chat, { method: "POST", headers: json, body: new TextEncoder().encode(payload) }),
+      loaded.fetch(chat, { method: "POST", headers: json, body: new TextEncoder().encode(payload).buffer }),
+      // a stream body, which can only be read once
+      loaded.fetch(chat, { method: "POST", headers: json, body: new Response(payload).body }),
+      // bodyless requests stay bodyless, as a url or as a Request
+      loaded.fetch(`${base}/models`),
+      loaded.fetch(new Request(`${base}/models`)),
+    ]);
+    assert.equal(replies.every((r) => r.status === 200), true);
+
+    assert.equal(seen.length, 8);
+    for (const sent of seen.filter((s) => s.url === "/v1/chat/completions")) {
+      assert.equal(sent.method, "POST");
+      assert.equal(JSON.parse(sent.body).metadata.call_source, "vibe_code", sent.body);
+      assert.equal(JSON.parse(sent.body).model, "mistral-medium-latest");
+      // the session rides as x-affinity and is the body's own
+      assert.equal(sent.headers["x-affinity"], JSON.parse(sent.body).metadata.session_id);
+      assert.equal(sent.headers["accept-encoding"], "gzip, deflate, br");
+    }
+    assert.equal(seen.filter((s) => s.url === "/v1/chat/completions").length, 6);
+    for (const sent of seen.filter((s) => s.url === "/v1/models")) {
+      assert.equal(sent.method, "GET");
+      assert.equal(sent.body, "");
+    }
+  } finally {
+    upstream.close();
+  }
+});
+
+test("the session magpie passed is the one the request speaks of", async () => {
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      seen.push({ url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString("utf8") });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${upstream.address().port}/v1`;
+
+  try {
+    const hooks = await plugin.server({ client: mockClient }, { upstreamBase: base });
+    // the account whoami typed at login: the plan label rides on the body
+    const loaded = await hooks.auth.loader(async () => ({
+      type: "api",
+      key: "vibe-key",
+      metadata: { keyType: "vibe", planType: "CHAT", planName: "INDIVIDUAL" },
+    }));
+    const body = JSON.stringify({ model: "mistral-medium-latest", messages: [{ role: "user", content: "fix the bug" }] });
+    const send = (headers) =>
+      loaded.fetch(`${base}/chat/completions`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body });
+
+    // magpie's own session header, or the agent's session-affinity one, names
+    // the session; it is the body's session_id and the x-affinity header
+    await send({ "x-magpie-session": "01a1e865-62ad-70e0-96bc-ae4d6761bf26" });
+    await send({ "x-session-affinity": "pi-session-1234" });
+    // and without one, the conversation's own id, stable for the same opening
+    await send({});
+    await send({});
+
+    const ids = seen.map((s) => ({
+      header: s.headers["x-affinity"],
+      body: JSON.parse(s.body).metadata.session_id,
+      plan: JSON.parse(s.body).metadata.user_plan,
+    }));
+    assert.deepEqual(ids.map((i) => i.header), ids.map((i) => i.body), "x-affinity is the body's session_id");
+    assert.equal(ids[0].body, "01a1e865-62ad-70e0-96bc-ae4d6761bf26");
+    assert.equal(ids[1].body, "pi-session-1234");
+    assert.equal(ids[2].body, ids[3].body);
+    assert.match(ids[2].body, /^[0-9a-f-]{36}$/);
+    assert.ok(ids.every((i) => i.plan === "Pro"), "user_plan is the label of the plan whoami reported");
+    // the session header itself is not forwarded
+    assert.equal(seen[0].headers["x-magpie-session"], undefined);
+    assert.equal(seen[1].headers["x-session-affinity"], undefined);
   } finally {
     upstream.close();
   }
@@ -350,7 +495,7 @@ function startAccountMock({ planType = "CHAT", budget = true } = {}) {
         return;
       }
       if (req.url === "/v1/billing/budget" && budget) {
-        assert.equal(req.headers["user-agent"], VIBE_SDK_USER_AGENT);
+        assert.equal(req.headers["user-agent"], DEFAULT_USER_AGENT);
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify({
@@ -539,7 +684,7 @@ test("usage hook reads a configured usage endpoint", async () => {
   const upstream = http.createServer((req, res) => {
     req.resume();
     req.on("end", () => {
-      assert.equal(req.headers["user-agent"], VIBE_SDK_USER_AGENT);
+      assert.equal(req.headers["user-agent"], DEFAULT_USER_AGENT);
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ plan: "Pro", used: 37, limit: 100 }));
     });

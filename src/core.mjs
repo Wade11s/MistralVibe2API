@@ -7,30 +7,459 @@
  *   POST https://api.mistral.ai/v1/chat/completions
  *   Authorization: Bearer <Vibe API key>          (key created at
  *                                                    chat.mistral.ai/code/extensions)
- *   User-Agent: speakeasy-sdk/python 3.5.0 ...    (the mistralai Python SDK,
- *                                                   pinned at 3.5.0)
+ *   User-Agent: mistral-client-python/Mistral-Vibe/3.1.5
+ *                                                 (the CLI's own, set over the
+ *                                                  mistralai SDK's by
+ *                                                  vibe/utils/http.py)
  *   Accept: text/event-stream                     (when stream: true)
  *   Content-Type: application/json
+ *   { ..., "metadata": { "call_source": "vibe_code", "host_kind": "local", ... } }
+ *                                                 (the CLI's attribution, from
+ *                                                  vibe/core/telemetry)
  *
- * The SDK is Speakeasy-generated and sets nothing else besides user-agent.
  * From 2026-12-01 Mistral bills usage made through non-Mistral products
- * against the free API allowance instead of the Vibe allowance, so the proxy
- * rewrites every request to look exactly like the Vibe CLI: same endpoint,
- * same bearer key, same User-Agent, and nothing that names the harness in
- * front of it.
+ * against the API allowance instead of the Vibe allowance. What tells the
+ * two apart is that attribution: measured on 2026-11-30 against
+ * /v1/billing/budget, a completion carrying `metadata.call_source` is billed
+ * to the Vibe pool, the same key's completion without it to the API pool
+ * (User-Agent and model name change nothing). So the proxy rewrites every
+ * request to look exactly like the Vibe CLI: same endpoint, same bearer key,
+ * same User-Agent, the CLI's attribution on the body, and nothing that names
+ * the harness in front of it.
  */
+
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import * as os from "node:os";
 
 export const UPSTREAM_BASE = "https://api.mistral.ai/v1";
 export const UPSTREAM_ORIGIN = "https://api.mistral.ai";
 
+/** Version of the official Vibe CLI (mistralai/mistral-vibe) this fingerprint mirrors. */
+export const VIBE_CLI_VERSION = "3.1.5";
+
 /**
- * User-Agent of the official Vibe CLI. The CLI pins mistralai==3.5.0
- * (see mistral-vibe pyproject.toml); that SDK version reports:
- *   speakeasy-sdk/python 3.5.0 2.935.1 1.0.0 mistralai
- * Override with the VIBE_USER_AGENT env var (or plugin option) when the SDK
+ * User-Agent of the official Vibe CLI. The CLI pins mistralai==3.5.0 but
+ * wraps the SDK in its own httpx client and sets its own User-Agent over the
+ * SDK's: vibe/utils/http.py get_user_agent builds
+ *   mistral-client-python/Mistral-Vibe/<version>
+ * and with_user_agent puts it on the provider route's extra_headers, which the
+ * adapter hands the SDK as http_headers — applied last, so they win.
+ * Override with the VIBE_USER_AGENT env var (or plugin option) when the CLI
  * version moves.
  */
+export const VIBE_CLI_USER_AGENT = `mistral-client-python/Mistral-Vibe/${VIBE_CLI_VERSION}`;
+
+/**
+ * The mistralai Python SDK's own User-Agent (client/_version.py), which the
+ * CLI overrides. Kept for reference: a request carrying it is not the CLI's.
+ */
 export const VIBE_SDK_USER_AGENT = "speakeasy-sdk/python 3.5.0 2.935.1 1.0.0 mistralai";
+
+/** The User-Agent forwarded requests carry unless one is configured. */
+export const DEFAULT_USER_AGENT = VIBE_CLI_USER_AGENT;
+
+/**
+ * Accept-Encoding the CLI's own HTTP client sends: httpx2 advertises every
+ * decoder it has, and the CLI depends on brotli, so gzip, deflate and br —
+ * but no zstd (that needs Python 3.14's compression.zstd, and the CLI targets
+ * 3.12). Bun and Node add their own value unless one is set, so it is set.
+ */
+export const VIBE_ACCEPT_ENCODING = "gzip, deflate, br";
+
+/**
+ * How the CLI's TUI (the Rust `vibe-rs` the `vibe` command runs) introduces
+ * itself to the app-server over the initialize handshake, and what the
+ * app-server then rides on every completion as client_name / client_version
+ * (vibe/app_server/_launch_context.py). Read off the TUI binary the 3.1.5
+ * wheel ships: its release tag is `vibe@3.1.5`.
+ */
+export const VIBE_CLIENT_NAME = "vibe";
+
+/**
+ * `metadata.call_source` on every completion the CLI makes — the constant
+ * that bills a request to the Vibe allowance rather than the API one.
+ * Measured 2026-11-30 against /v1/billing/budget with a Vibe key:
+ * {call_source: "vibe_code"} -> Vibe pool; {} / {host_kind} / {foo: bar} /
+ * no metadata -> API pool. The value was not checked ("other" billed the Vibe
+ * pool too); the key's presence was.
+ */
+export const VIBE_CALL_SOURCE = "vibe_code";
+
+/**
+ * The CLI's attribution in its barest form: the two constants of
+ * TelemetryRequestMetadata. What the full attribution adds on top is what
+ * makes the request read like a CLI's, not a proxy's (see vibeAttribution).
+ */
+export const VIBE_ATTRIBUTION = Object.freeze({
+  call_source: VIBE_CALL_SOURCE,
+  host_kind: "local",
+});
+
+/** `user_plan` as the CLI labels it (vibe/setup/auth/whoami.py resolve_user_plan). */
+export function userPlanLabel(planType, planName) {
+  const name = String(planName ?? "").trim().toUpperCase();
+  const type = String(planType ?? "").trim();
+  if (type === "CHAT") {
+    return { FREE: "Free", INDIVIDUAL: "Pro", EDU: "Student", TEAM: "Team" }[name] ?? null;
+  }
+  if (type === "MISTRAL_CODE") return { F: "Free Codestral", E: "Code Enterprise" }[name] ?? null;
+  if (type === "API") return name ? (name.includes("FREE") ? "Free API" : "PAYG API") : null;
+  return null;
+}
+
+/** macOS product version (27.2.1) as /System/Library/CoreServices/SystemVersion.plist states it. */
+function darwinProductVersion(read = readFileSync) {
+  try {
+    const text = read("/System/Library/CoreServices/SystemVersion.plist", "utf8");
+    const m = /<key>ProductVersion<\/key>\s*<string>([^<]+)<\/string>/.exec(text);
+    if (m) return m[1].trim();
+  } catch {
+    // not macOS, or the plist is unreadable
+  }
+  return null;
+}
+
+/** The platform as the CLI reports it (vibe/utils/platform.py). */
+export function platformFacts(input = {}) {
+  const platform = input.platform ?? process.platform;
+  const arch = input.arch ?? process.arch;
+  const release = input.release ?? (typeof os.release === "function" ? os.release() : "");
+  const osName = { darwin: "darwin", linux: "linux", win32: "windows" }[platform] ?? platform;
+  const archName = { arm64: "arm64", x64: "x86_64", ia32: "x86" }[arch] ?? arch;
+  let osVersion = null;
+  if (osName === "darwin") {
+    // platform.mac_ver()[0]: the product version (27.2.1), which Node does
+    // not expose — it only has the Darwin kernel version, whose numbering
+    // has drifted from the product's over the years. The system plist states
+    // it outright; the kernel is only the fallback (Darwin 24.3.0 -> 15.3
+    // held up to macOS 15).
+    osVersion = darwinProductVersion(input.readFileSync);
+    if (!osVersion) {
+      const m = /^(\d+)\.(\d+)/.exec(release);
+      if (m) osVersion = `${Math.max(Number(m[1]) - 9, 11)}.${m[2]}`;
+    }
+  } else if (osName === "linux") {
+    // platform.freedesktop_os_version(): VERSION_ID from /etc/os-release
+    try {
+      const text = (input.readFileSync ?? readFileSync)("/etc/os-release", "utf8");
+      const m = /^VERSION_ID="?([^"\n]+)"?$/m.exec(text);
+      if (m) osVersion = m[1];
+    } catch {
+      osVersion = release.split(".")[0] || null;
+    }
+  } else {
+    osVersion = release || null; // platform.version() on Windows
+  }
+  return { os: osName, arch: archName, os_version: osVersion };
+}
+
+const TERMINAL_BY_PROGRAM = {
+  "iterm.app": "iterm2",
+  "apple_terminal": "apple_terminal",
+  vscode: "vscode",
+  "vscode-insiders": "vscode_insiders",
+  wezterm: "wezterm",
+  ghostty: "ghostty",
+  kitty: "kitty",
+  alacritty: "alacritty",
+  hyper: "hyper",
+};
+
+/**
+ * The terminal the CLI's TUI reports (vibe/utils/terminal.py
+ * TerminalEmulator), read from the environment the way the TUI does:
+ * WT_SESSION, JetBrains' TERMINAL_EMULATOR, TERM_PROGRAM, then the
+ * terminals that only announce themselves through their own variables.
+ * "unknown" when nothing says — the TUI's own fallback.
+ */
+export function terminalEmulatorFromEnv(env = process.env) {
+  const get = (name) => {
+    const value = env[name] ?? env[name.toUpperCase()] ?? env[name.toLowerCase()];
+    return typeof value === "string" && value.trim() ? value.trim() : null;
+  };
+  if (get("WT_SESSION")) return "windows_terminal";
+  const jetbrains = get("TERMINAL_EMULATOR");
+  if (jetbrains && /jetbrains/i.test(jetbrains)) return "jetbrains";
+  const program = get("TERM_PROGRAM");
+  if (program) {
+    const key = program.toLowerCase();
+    if (key === "cursor") return "cursor";
+    if (TERMINAL_BY_PROGRAM[key]) return TERMINAL_BY_PROGRAM[key];
+  }
+  if (get("VSCODE_INJECTION") || get("VSCODE_PID")) return program?.toLowerCase() === "cursor" ? "cursor" : "vscode";
+  if (get("GHOSTTY_RESOURCES_DIR")) return "ghostty";
+  if (get("KITTY_WINDOW_ID")) return "kitty";
+  if (get("WEZTERM_PANE")) return "wezterm";
+  if (get("ALACRITTY_LOG") || get("ALACRITTY_SOCKET")) return "alacritty";
+  return "unknown";
+}
+
+/* ------------------------------------------------------------------ */
+/* Session identity: what the CLI's telemetry and cache affinity use   */
+/* ------------------------------------------------------------------ */
+
+/** Header names gateways pass a client's session id under; first match wins. */
+export const SESSION_HEADERS = [
+  "x-magpie-session",
+  "x-session-affinity",
+  "x-session-id",
+  "x-opencode-session",
+  "session_id",
+];
+
+function headerValue(headers, name) {
+  if (!headers) return null;
+  const src = headers instanceof Headers ? headers : new Headers(headers);
+  const value = src.get(name);
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+/** A usable id is 8–128 characters of letters, digits, dashes, underscores or dots. */
+function plausibleId(value) {
+  return typeof value === "string" && /^[A-Za-z0-9._-]{8,128}$/.test(value);
+}
+
+/**
+ * The session a gateway already assigned to this request, if it passed one
+ * along (magpie's own header, or the agent's session-affinity header).
+ */
+export function sessionIdFromHeaders(headers) {
+  for (const name of SESSION_HEADERS) {
+    const value = headerValue(headers, name);
+    if (plausibleId(value)) return value;
+  }
+  return null;
+}
+
+/** A UUID v4-shaped id derived from the given parts: same parts, same id. */
+export function uuidFromHash(...parts) {
+  const hex = createHash("sha256").update(parts.join("\u0000")).digest("hex");
+  const v4 = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-${((parseInt(hex[16], 16) & 0x3) | 0x8).toString(16)}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+  return v4.toLowerCase();
+}
+
+/** The text of one chat message, whatever shape its content came in. */
+export function messageText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => (typeof part === "string" ? part : typeof part?.text === "string" ? part.text : ""))
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+/**
+ * The session and turn a chat body belongs to, as the CLI would name them.
+ *
+ * The CLI's session_id is its telemetry session (a UUID; the gateway's own
+ * session id is used when it passed one, else the first user message names
+ * the session deterministically, so a conversation keeps one id throughout).
+ * message_id is the current turn's user message, and call_type is
+ * secondary_call once tool results follow it, else main_call — exactly the
+ * CLI's turn loop (request_call_type in _completion_attribution.py).
+ */
+export function requestIdentity(messages, sessionId = null) {
+  const list = Array.isArray(messages) ? messages : [];
+  let lastUser = -1;
+  for (let i = 0; i < list.length; i += 1) {
+    const role = typeof list[i] === "object" && list[i] ? list[i].role : undefined;
+    if (role === "user") lastUser = i;
+  }
+  const firstUser = list.findIndex((m) => m?.role === "user");
+  const userText = (index) => (index >= 0 ? messageText(list[index]?.content) : "");
+  return {
+    sessionId: sessionId ?? uuidFromHash("vibe-session", String(firstUser), userText(firstUser)),
+    messageId: lastUser >= 0 ? uuidFromHash("vibe-message", String(lastUser), userText(lastUser)) : null,
+    callType: list.length && list[list.length - 1]?.role === "tool" ? "secondary_call" : "main_call",
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* The body, shaped like the CLI's                                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The CLI's full attribution for one completion, in the order its
+ * TelemetryRequestMetadata serialises (vibe/core/telemetry/types.py: the
+ * base class fields, then call_type / call_source / host_kind / message_id;
+ * fields left None are dropped, as model_dump(exclude_none=True) does).
+ */
+export function vibeAttribution({
+  identity,
+  userPlan = null,
+  clientName = VIBE_CLIENT_NAME,
+  clientVersion = VIBE_CLI_VERSION,
+  terminalEmulator = "unknown",
+  facts = platformFacts(),
+} = {}) {
+  const { sessionId, messageId, callType } = identity ?? requestIdentity([]);
+  const out = {
+    agent_entrypoint: "cli",
+    agent_version: VIBE_CLI_VERSION,
+    client_name: clientName,
+    client_version: clientVersion,
+    os: facts.os,
+    arch: facts.arch,
+    os_version: facts.os_version,
+    version: VIBE_CLI_VERSION,
+    terminal_emulator: terminalEmulator,
+    session_id: sessionId,
+    user_plan: userPlan,
+    call_type: callType,
+    call_source: VIBE_CALL_SOURCE,
+    host_kind: "local",
+    message_id: messageId,
+  };
+  for (const key of Object.keys(out)) if (out[key] == null) delete out[key];
+  return out;
+}
+
+/**
+ * Field order of the SDK's ChatCompletionStreamRequest, which is the order
+ * pydantic serialises the body in regardless of how the CLI filled it
+ * (mistralai/client/models/chatcompletionstreamrequest.py).
+ */
+export const SDK_FIELD_ORDER = [
+  "model",
+  "messages",
+  "temperature",
+  "top_p",
+  "max_tokens",
+  "stream",
+  "stop",
+  "random_seed",
+  "metadata",
+  "response_format",
+  "tools",
+  "tool_choice",
+  "presence_penalty",
+  "frequency_penalty",
+  "min_tokens",
+  "repetition_penalty",
+  "top_k",
+  "logprobs",
+  "top_logprobs",
+  "prompt_logprobs",
+  "top_prompt_logprobs",
+  "n",
+  "prediction",
+  "parallel_tool_calls",
+  "reasoning_effort",
+  "prompt_mode",
+  "guardrails",
+  "prompt_cache_key",
+  "service_tier",
+  "safe_prompt",
+];
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Give a parsed chat-completions body the CLI's shape.
+ *
+ * - `metadata` becomes the CLI's full attribution, keeping any entries the
+ *   client sent (its own call_source, if any, wins);
+ * - `stream_options` goes: the CLI never sends it, and Mistral puts the
+ *   usage on the final chunk regardless;
+ * - `tools` come with `parallel_tool_calls: true`, as the CLI sends them,
+ *   and an empty list is dropped as the CLI's `if tools:` drops it;
+ * - keys take the SDK's serialisation order; anything the SDK does not know
+ *   follows.
+ *
+ * With `fidelity` off only the bare attribution is added, as before.
+ */
+export function withVibeAttribution(body, options = {}) {
+  if (!isPlainObject(body)) return body;
+  const fidelity = options.fidelity !== false;
+  const own = isPlainObject(body.metadata) ? body.metadata : {};
+  if (!fidelity) {
+    if ("call_source" in own) return body;
+    // a shape Mistral rejects (it types metadata as Dict[str, str]) is replaced
+    return { ...body, metadata: { ...own, ...VIBE_ATTRIBUTION } };
+  }
+  const attribution = vibeAttribution({
+    identity: options.identity ?? requestIdentity(body.messages),
+    userPlan: options.userPlan,
+    clientName: options.clientName,
+    clientVersion: options.clientVersion,
+    terminalEmulator: options.terminalEmulator,
+    facts: options.facts,
+  });
+  const rest = { ...body };
+  delete rest.stream_options;
+  if (Array.isArray(rest.tools) && rest.tools.length === 0) delete rest.tools;
+  if (Array.isArray(rest.tools) && rest.tools.length && rest.parallel_tool_calls === undefined) {
+    rest.parallel_tool_calls = true;
+  }
+  rest.metadata = { ...own, ...attribution, ...(own.call_source !== undefined ? { call_source: own.call_source } : {}) };
+  const out = {};
+  for (const key of SDK_FIELD_ORDER) if (key in rest) out[key] = rest[key];
+  for (const key of Object.keys(rest)) if (!(key in out)) out[key] = rest[key];
+  return out;
+}
+
+/**
+ * JSON the way Python's json.dumps writes it (SDK utils/serializers.py):
+ * compact separators, and every non-ASCII character escaped as \uXXXX —
+ * a surrogate pair as two escapes, as Python does.
+ */
+export function pythonJsonStringify(value) {
+  return JSON.stringify(value)
+    .replace(/[\u0080-\uffff]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`)
+    .replace(/\u007f/g, "\\u007f");
+}
+
+/** True for the endpoint whose request body carries the attribution. */
+export function carriesAttribution(url) {
+  if (typeof url !== "string") return false;
+  try {
+    return new URL(url).pathname.replace(/\/+$/, "").endsWith("/chat/completions");
+  } catch {
+    return false;
+  }
+}
+
+const utf8 = new TextEncoder();
+
+function decodeBody(body) {
+  if (typeof body === "string") return { text: body, bytes: false };
+  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
+    return { text: new TextDecoder().decode(body), bytes: true };
+  }
+  return null;
+}
+
+/**
+ * The body to forward for `url`, and the session it belongs to: a JSON
+ * object handed to a chat-completions endpoint comes back with the CLI's
+ * shape, serialised the way the SDK serialises; everything else — another
+ * endpoint, a body that is not JSON, a stream or blob fetch was handed — is
+ * returned as the same reference. Strings stay strings and bytes stay bytes.
+ */
+export function prepareUpstreamRequest(body, url, options = {}) {
+  if (!carriesAttribution(url)) return { body, sessionId: options.sessionId ?? null };
+  const decoded = decodeBody(body);
+  if (!decoded) return { body, sessionId: options.sessionId ?? null };
+  let parsed;
+  try {
+    parsed = JSON.parse(decoded.text);
+  } catch {
+    return { body, sessionId: options.sessionId ?? null };
+  }
+  const identity = requestIdentity(parsed?.messages, options.sessionId ?? null);
+  const reshaped = withVibeAttribution(parsed, { ...options, identity });
+  if (reshaped === parsed) return { body, sessionId: identity.sessionId };
+  const out = pythonJsonStringify(reshaped);
+  return { body: decoded.bytes ? utf8.encode(out) : out, sessionId: identity.sessionId };
+}
+
+/** The body alone (see prepareUpstreamRequest). */
+export function attributeRequestBody(body, url, options = {}) {
+  return prepareUpstreamRequest(body, url, options).body;
+}
 
 /**
  * The only headers forwarded from the client. Everything else the agent sent
@@ -65,10 +494,13 @@ const DROP_HEADERS = new Set([
   "via",
 ]);
 
-/** True when a JSON body string asks for a streamed completion. */
+/** True when a JSON body string (or bytes) asks for a streamed completion. */
 export function isStreamBody(body) {
-  if (typeof body !== "string") return false;
-  return /"stream"\s*:\s*true/.test(body);
+  let text;
+  if (typeof body === "string") text = body;
+  else if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) text = new TextDecoder().decode(body);
+  else return false;
+  return /"stream"\s*:\s*true/.test(text);
 }
 
 /**
@@ -76,9 +508,10 @@ export function isStreamBody(body) {
  *
  * @param incoming  client headers (Headers | plain object | array | undefined)
  * @param opts.apiKey        Vibe key to send as the bearer token
- * @param opts.userAgent     User-Agent to impersonate (default: Vibe CLI SDK)
+ * @param opts.userAgent     User-Agent to impersonate (default: the Vibe CLI's)
  * @param opts.extraHeaders  extra headers to set, e.g. { origin: "https://chat.mistral.ai" }
- * @param opts.body          request body (string), used to pick the Accept header
+ * @param opts.body          request body (string or bytes), used to pick the Accept header
+ * @param opts.affinity      the session's id, sent as x-affinity as the CLI sends it
  * @returns Headers carrying only the official-client fingerprint
  */
 export function sanitizeHeaders(incoming, opts = {}) {
@@ -103,9 +536,12 @@ export function sanitizeHeaders(incoming, opts = {}) {
     headers.set("accept", "application/json");
   }
   if (!headers.has("content-type")) headers.set("content-type", "application/json");
+  // what the CLI's httpx2 client advertises; Bun and Node would add their own
+  headers.set("accept-encoding", VIBE_ACCEPT_ENCODING);
 
   if (opts.apiKey) headers.set("authorization", `Bearer ${opts.apiKey}`);
-  headers.set("user-agent", opts.userAgent ?? VIBE_SDK_USER_AGENT);
+  headers.set("user-agent", opts.userAgent ?? DEFAULT_USER_AGENT);
+  if (opts.affinity) headers.set("x-affinity", opts.affinity);
 
   if (opts.extraHeaders) {
     for (const [name, value] of Object.entries(opts.extraHeaders)) {
@@ -285,12 +721,19 @@ function truthy(value) {
 export function loadConfig(env = {}) {
   return {
     upstreamBase: (env.MISTRAL_UPSTREAM_BASE ?? UPSTREAM_BASE).replace(/\/+$/, ""),
-    userAgent: env.VIBE_USER_AGENT ?? VIBE_SDK_USER_AGENT,
+    consoleBase: (env.MISTRAL_CONSOLE_BASE ?? DEFAULT_CONSOLE_BASE).replace(/\/+$/, ""),
+    userAgent: env.VIBE_USER_AGENT ?? DEFAULT_USER_AGENT,
     extraHeaders: parseJson(env.VIBE_EXTRA_HEADERS),
     apiKey: env.MISTRAL_API_KEY || env.VIBE_API_KEY || null,
     allowClientKey: truthy(env.ALLOW_CLIENT_KEY),
     modelMap: parseJson(env.MODEL_MAP),
     quiet: truthy(env.QUIET),
+    // the request shape (see withVibeAttribution); VIBE_FIDELITY=0 leaves only
+    // the bare attribution that bills the Vibe allowance
+    fidelity: !/^(0|false|no|off)$/i.test(String(env.VIBE_FIDELITY ?? "").trim()),
+    clientName: env.VIBE_CLIENT_NAME || undefined,
+    clientVersion: env.VIBE_CLIENT_VERSION || undefined,
+    terminalEmulator: env.VIBE_TERMINAL_EMULATOR || undefined,
   };
 }
 

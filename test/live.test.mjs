@@ -24,12 +24,14 @@ import { test } from "node:test";
 
 import {
   computeCost,
+  DEFAULT_USER_AGENT,
   extractUsage,
   fetchBilling,
+  identifyKey,
   MODEL_PRICES,
+  poolForKeyType,
   sanitizeHeaders,
   UPSTREAM_BASE,
-  VIBE_SDK_USER_AGENT,
 } from "../src/core.mjs";
 import { splitDeltaContent } from "../src/anthropic.mjs";
 
@@ -322,9 +324,75 @@ test("the Vibe CLI fingerprint is what we send", live, async () => {
   // A wrong User-Agent would still work today, but the whole point of the
   // proxy is the fingerprint: guard it against accidental drift.
   const streamHeaders = headers('{"stream":true}');
-  assert.equal(streamHeaders.get("user-agent"), VIBE_SDK_USER_AGENT);
+  assert.equal(streamHeaders.get("user-agent"), DEFAULT_USER_AGENT);
   assert.equal(streamHeaders.get("accept"), "text/event-stream");
   assert.equal(streamHeaders.get("authorization"), `Bearer ${API_KEY}`);
   const jsonHeaders = headers('{"stream":false}');
   assert.equal(jsonHeaders.get("accept"), "application/json");
+});
+
+/**usage_percentage of both pools, or null when /budget is unreadable. */
+async function readPools() {
+  const { budget } = await fetchBilling(API_KEY, { upstreamBase: BASE });
+  if (!budget?.vibe_budget || !budget?.api_budget) return null;
+  return {
+    vibe_budget: budget.vibe_budget.usage_percentage,
+    api_budget: budget.api_budget.usage_percentage,
+  };
+}
+
+test("a completion through the plugin is billed to the key's own allowance pool", live, async (t) => {
+  // The bug this guards: Mistral bills a completion to the Vibe allowance
+  // only when the request carries the CLI's attribution (metadata.call_source);
+  // the same Vibe key without it is billed to the API allowance. Measured,
+  // not assumed: read both pools, complete once through the plugin's loader
+  // fetch, read them again, and see which one moved.
+  const info = await identifyKey(API_KEY, {});
+  if (info.keyType !== "vibe" && info.keyType !== "api") {
+    t.skip(`whoami did not type the key (${JSON.stringify(info)}); pool unknown`);
+    return;
+  }
+  const before = await readPools();
+  if (!before) {
+    t.skip("budget endpoint not readable with this key (no usage permission)");
+    return;
+  }
+  const { model } = await ensureSetup();
+
+  const plugin = (await import("../index.mjs")).default;
+  const hooks = await plugin.server({ client: {} }, { upstreamBase: BASE });
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: API_KEY }));
+  // A per-run nonce keeps the prompt cold, so the whole cost lands after
+  // `before` was read.
+  const nonce = Math.random().toString(36).slice(2);
+  const response = await loaded.fetch(`${BASE}/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model,
+      messages: [{ role: "user", content: `Pool probe ${nonce}: reply with just: OK` }],
+      max_tokens: 16,
+    }),
+  });
+  const text = await response.text();
+  assert.equal(response.status, 200, `${model} answered 200 (${text.slice(0, 300)})`);
+
+  // Billing lags the response by a few seconds.
+  let after = before;
+  for (let i = 0; i < 20; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    after = (await readPools()) ?? after;
+    if (after.vibe_budget !== before.vibe_budget || after.api_budget !== before.api_budget) break;
+  }
+  const own = poolForKeyType(info.keyType);
+  const other = own === "vibe_budget" ? "api_budget" : "vibe_budget";
+  assert.ok(
+    after[own] > before[own],
+    `${own} moved for a ${info.keyType} key (${before[own]} -> ${after[own]})`
+  );
+  assert.equal(
+    after[other],
+    before[other],
+    `${other} must not move for a ${info.keyType} key (${before[other]} -> ${after[other]})`
+  );
 });
