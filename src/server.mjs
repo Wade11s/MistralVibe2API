@@ -219,7 +219,7 @@ async function handleChatCompletions(req, res, config, stats) {
   body.model = mapModel(body.model, config.modelMap);
   // the CLI's shape: its attribution on the body (what bills the Vibe
   // allowance), its field order and encoding, and the session as x-affinity
-  const { payload, sessionId } = await config.shaper(req, body);
+  const { payload, sessionId } = await config.shaper(req, body, apiKey);
 
   const upstream = await fetch(`${config.upstreamBase}/chat/completions`, {
     method: "POST",
@@ -262,7 +262,7 @@ async function handleAnthropicMessages(req, res, config, stats) {
 
   const openAI = anthropicRequestToOpenAI(body);
   openAI.model = mapModel(openAI.model, config.modelMap);
-  const { payload, sessionId } = await config.shaper(req, openAI);
+  const { payload, sessionId } = await config.shaper(req, openAI, apiKey);
 
   const upstream = await fetch(`${config.upstreamBase}/chat/completions`, {
     method: "POST",
@@ -345,23 +345,30 @@ function handleCountTokens(req, res, body) {
 /**
  * Puts a parsed chat body into the Vibe CLI's shape for this proxy's
  * config, and names the session it belongs to: the one the client sent a
- * session header for, else the conversation's own. The user's plan label is
- * read once from whoami when a key is configured (best effort).
+ * session header for, else the conversation's own. The plan label is read
+ * from whoami once per key, keyed by the key actually used for the request:
+ * with ALLOW_CLIENT_KEY that can differ from the configured one.
  */
 function createShaper(config) {
-  let userPlanPromise = null;
-  const userPlan = () => {
-    if (!config.apiKey) return Promise.resolve(null);
-    userPlanPromise ??= identifyKey(config.apiKey, config)
-      .then((info) => userPlanLabel(info.planType, info.planName))
-      .catch(() => null);
-    return userPlanPromise;
+  const plans = new Map();
+  const userPlan = (key) => {
+    // In minimal mode the label is unused, so do not pay whoami's latency.
+    if (!config.fidelity || !key) return Promise.resolve(null);
+    if (!plans.has(key)) {
+      plans.set(
+        key,
+        identifyKey(key, config)
+          .then((info) => userPlanLabel(info.planType, info.planName))
+          .catch(() => null)
+      );
+    }
+    return plans.get(key);
   };
-  return async function shaper(req, body) {
+  return async function shaper(req, body, apiKey) {
     const identity = requestIdentity(body.messages, sessionIdFromHeaders(req.headers));
     const reshaped = withVibeAttribution(body, {
       fidelity: config.fidelity,
-      userPlan: await userPlan(),
+      userPlan: await userPlan(apiKey),
       clientName: config.clientName,
       clientVersion: config.clientVersion,
       terminalEmulator: config.terminalEmulator ?? terminalEmulatorFromEnv(),

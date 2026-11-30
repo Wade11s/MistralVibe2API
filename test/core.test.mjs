@@ -508,6 +508,11 @@ test("attributeRequestBody reshapes JSON bodies on chat completions only", () =>
     assert.equal(attributeRequestBody(text, url), text);
   }
 
+  // invalid UTF-8 is not a JSON body: the original bytes must survive
+  const binary = Buffer.from([0x80, 0xff, 0x41]);
+  assert.equal(attributeRequestBody(binary, chat), binary);
+  assert.equal(attributeRequestBody(binary, "https://api.mistral.ai/v1/upload"), binary);
+
   // a region endpoint or a local mock work the same
   assert.match(attributeRequestBody(text, "http://127.0.0.1:8317/v1/chat/completions?x=1"), /"call_source":"vibe_code"/);
 });

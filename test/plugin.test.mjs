@@ -817,3 +817,48 @@ test("provider.models keeps the static list when the upstream fails", async () =
   const result = await hooks.provider.models(base, { auth: { type: "api", key: "k" } });
   assert.deepEqual(result, base.models);
 });
+
+test("non-chat bodies are forwarded byte-for-byte, including Request bodies and streams", async () => {
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      seen.push({ url: req.url, method: req.method, body: Buffer.concat(chunks) });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${upstream.address().port}/v1`;
+  // invalid UTF-8 on purpose: decoding it would turn 0x80/0xff into U+FFFD
+  const bytes = Buffer.from([0x80, 0xff, 0x41, 0x00, 0xfe]);
+  const headers = { "content-type": "application/octet-stream" };
+
+  try {
+    const hooks = await plugin.server({ client: mockClient }, { upstreamBase: base });
+    const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "vibe-key" }));
+
+    const replies = await Promise.all([
+      // bytes in init
+      loaded.fetch(`${base}/upload`, { method: "POST", headers, body: bytes }),
+      // a Request carrying its own bytes, with no init
+      loaded.fetch(new Request(`${base}/upload`, { method: "POST", headers, body: bytes })),
+      // a stream body keeps the caller's duplex setting and its bytes
+      loaded.fetch(`${base}/upload`, {
+        method: "POST",
+        headers,
+        body: new Response(bytes).body,
+        duplex: "half",
+      }),
+    ]);
+    assert.equal(replies.every((r) => r.status === 200), true);
+    assert.equal(seen.length, 3);
+    for (const sent of seen) {
+      assert.equal(sent.method, "POST");
+      assert.deepEqual(sent.body, bytes);
+    }
+  } finally {
+    upstream.close();
+  }
+});

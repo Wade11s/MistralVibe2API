@@ -21,11 +21,13 @@
  */
 
 import {
+  carriesAttribution,
   prepareUpstreamRequest,
   budgetToWindows,
   DEFAULT_CONSOLE_BASE,
   fetchBilling,
   identifyKey,
+  isStreamBody,
   loadConfig,
   MODELS,
   openAIModelsFromUpstream,
@@ -202,6 +204,23 @@ const MistralVibePlugin = async (input, options = {}) => {
           async fetch(input, init) {
             const url = typeof input === "string" || input instanceof URL ? String(input) : input.url;
             const clientHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
+            const headers = sanitizeHeaders(clientHeaders, {
+              apiKey,
+              userAgent: opts.userAgent,
+              extraHeaders: opts.extraHeaders,
+              body: init?.body,
+            });
+
+            // Only a chat completion needs its body read. Anything else —
+            // models, billing, binary uploads — goes out byte-for-byte, with
+            // the Request's own body and the caller's duplex setting intact.
+            if (!carriesAttribution(url)) {
+              if (input instanceof Request && init?.body == null) {
+                return fetch(input, { ...init, headers });
+              }
+              return fetch(url, { ...init, headers });
+            }
+
             // magpie hands the body in init; a Request carries its own, and
             // either may come as a stream, which can only be read once.
             let body = init?.body;
@@ -222,13 +241,8 @@ const MistralVibePlugin = async (input, options = {}) => {
               terminalEmulator: opts.terminalEmulator ?? terminalEmulatorFromEnv(),
               sessionId: sessionIdFromHeaders(clientHeaders) ?? undefined,
             });
-            const headers = sanitizeHeaders(clientHeaders, {
-              apiKey,
-              userAgent: opts.userAgent,
-              extraHeaders: opts.extraHeaders,
-              body: forwarded,
-              affinity: sessionId ?? undefined,
-            });
+            headers.set("accept", isStreamBody(forwarded) ? "text/event-stream" : "application/json");
+            if (sessionId) headers.set("x-affinity", sessionId);
             return fetch(url, {
               ...init,
               method: init?.method ?? input?.method,

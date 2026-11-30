@@ -427,7 +427,15 @@ const utf8 = new TextEncoder();
 function decodeBody(body) {
   if (typeof body === "string") return { text: body, bytes: false };
   if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
-    return { text: new TextDecoder().decode(body), bytes: true };
+    try {
+      // fatal: invalid UTF-8 (a binary upload sent to a chat URL) is not
+      // something to rewrite — return the original bytes instead of silently
+      // replacing them with U+FFFD.
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(body);
+      return { text, bytes: true };
+    } catch {
+      return null;
+    }
   }
   return null;
 }

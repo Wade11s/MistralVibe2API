@@ -483,3 +483,122 @@ test("streaming completions count usage from the final chunk", async () => {
     upstream.server.close();
   }
 });
+
+test("user_plan comes from the key actually used, not always the configured one", async () => {
+  const whoamiKeys = [];
+  const chats = [];
+  const upstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const key = (req.headers.authorization ?? "").replace(/^Bearer /, "");
+      if (req.url === "/api/vibe/whoami") {
+        whoamiKeys.push(key);
+        const name = key === "client-key-team" ? "TEAM" : "INDIVIDUAL";
+        res.writeHead(200, { "content-type": "application/json" });
+        return res.end(JSON.stringify({ plan_type: "CHAT", plan_name: name }));
+      }
+      if (req.url === "/v1/chat/completions") {
+        chats.push({ key, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
+        res.writeHead(200, { "content-type": "application/json" });
+        return res.end(JSON.stringify({
+          choices: [{ finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }));
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+
+  const config = loadConfig({
+    MISTRAL_UPSTREAM_BASE: `http://127.0.0.1:${upstream.address().port}/v1`,
+    MISTRAL_CONSOLE_BASE: `http://127.0.0.1:${upstream.address().port}`,
+    MISTRAL_API_KEY: "vibe-secret-key",
+    ALLOW_CLIENT_KEY: "1",
+    QUIET: "1",
+  });
+  const proxy = createProxyServer(config);
+  await new Promise((r) => proxy.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${proxy.address().port}`;
+
+  try {
+    const send = (key) => fetch(`${base}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(key ? { authorization: `Bearer ${key}` } : {}),
+      },
+      body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }),
+    });
+
+    assert.equal((await send("client-key-team")).status, 200);
+    assert.equal((await send(null)).status, 200);
+
+    assert.equal(chats.length, 2);
+    assert.equal(chats[0].key, "client-key-team");
+    assert.equal(chats[0].body.metadata.user_plan, "Team", "the client key's plan");
+    assert.equal(chats[1].key, "vibe-secret-key");
+    assert.equal(chats[1].body.metadata.user_plan, "Pro", "the configured key's plan");
+    // one whoami per key, cached after that
+    assert.deepEqual(whoamiKeys, ["client-key-team", "vibe-secret-key"]);
+  } finally {
+    proxy.close();
+    upstream.close();
+  }
+});
+
+test("fidelity=0 skips the whoami lookup entirely", async () => {
+  let whoamiCalls = 0;
+  const upstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (req.url === "/api/vibe/whoami") {
+        whoamiCalls += 1;
+        // The old code waited for this before starting the chat request.
+        setTimeout(() => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ plan_type: "CHAT", plan_name: "INDIVIDUAL" }));
+        }, 1500);
+        return;
+      }
+      if (req.url === "/v1/chat/completions") {
+        res.writeHead(200, { "content-type": "application/json" });
+        return res.end(JSON.stringify({
+          choices: [{ finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }));
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+
+  const config = loadConfig({
+    MISTRAL_UPSTREAM_BASE: `http://127.0.0.1:${upstream.address().port}/v1`,
+    MISTRAL_CONSOLE_BASE: `http://127.0.0.1:${upstream.address().port}`,
+    MISTRAL_API_KEY: "vibe-secret-key",
+    VIBE_FIDELITY: "0",
+    QUIET: "1",
+  });
+  const proxy = createProxyServer(config);
+  await new Promise((r) => proxy.listen(0, "127.0.0.1", r));
+
+  try {
+    const t0 = Date.now();
+    const res = await fetch(`http://127.0.0.1:${proxy.address().port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "m", messages: [] }),
+    });
+    assert.equal(res.status, 200);
+    assert.ok(Date.now() - t0 < 1200, "the chat did not wait for whoami");
+    assert.equal(whoamiCalls, 0, "minimal mode never asks whoami");
+  } finally {
+    proxy.close();
+    upstream.close();
+  }
+});

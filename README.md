@@ -147,7 +147,7 @@ x-affinity: 01a1e865-62ad-70e0-96bc-ae4d6761bf26
 - **system prompt、工具定义、thinking 回放、请求节奏**是 agent（Pi/Claude/Codex）的，不是 CLI 的；这些在请求内容里，插件不改写。
 - `session_id` / `message_id` 在网关没给会话头时是从消息内容派生的，不是 CLI 的随机 UUID；形态一致但不是同一个 id 空间。
 
-如果只想保留“记 Vibe 池”的最小改动，把插件选项设成 `{"fidelity": false}`（独立反代是 `VIBE_FIDELITY=0`），就只注入 `metadata.call_source` / `host_kind`，不做其他改写。
+如果只想保留“记 Vibe 池”的最小改动，把插件选项设成 `{"fidelity": false}`（独立反代是 `VIBE_FIDELITY=0`），就只注入 `metadata.call_source` / `host_kind`，不做其他改写，也不会为了读取 plan 标签去调 whoami。独立反代开启 `ALLOW_CLIENT_KEY=1` 时，`user_plan` 按**实际转发的那个 key**读取并缓存，不会把配置 key 的 plan 贴到客户端 key 的请求上。非 chat 请求（例如二进制上传）不改写 body，字节和 `duplex` 原样透传。
 
 ### 关键实测：Vibe key 记哪个池，由请求体的 `metadata.call_source` 决定
 
