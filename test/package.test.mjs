@@ -76,6 +76,14 @@ test("package.json has license, engines and an npm files list", () => {
   assert.ok(existsSync(join(root, "LICENSE")), "LICENSE file present");
 });
 
+test("package.json points npm and magpie at the maintained fork", () => {
+  // magpie installs a GitHub-listed plugin from npm when the package names
+  // this repository, so the repository link has to be the maintained fork.
+  const repo = pkg.repository?.url ?? "";
+  assert.match(repo, /github\.com\/Wade11s\/MistralVibe2API(?:$|\.git)/);
+  assert.match(pkg.homepage ?? "", /github\.com\/Wade11s\/MistralVibe2API/);
+});
+
 test("every tracked source file parses as ESM", async () => {
   const files = [
     "index.mjs",

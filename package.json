@@ -5,6 +5,14 @@
   "type": "module",
   "main": "./index.mjs",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Wade11s/MistralVibe2API.git"
+  },
+  "homepage": "https://github.com/Wade11s/MistralVibe2API#readme",
+  "bugs": {
+    "url": "https://github.com/Wade11s/MistralVibe2API/issues"
+  },
   "keywords": [
     "opencode",
     "opencode-plugin",

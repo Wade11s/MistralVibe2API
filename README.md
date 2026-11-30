@@ -8,7 +8,9 @@
 
 > **背景**：Mistral 通知自 2026-12-01 起，通过非 Mistral 产品（第三方编程工具 / harness）使用 Vibe key 的用量将计入每月的免费 API 额度，而不再计入 Vibe 额度。本项目的思路是：让请求在 Mistral 侧看起来就是官方 Vibe CLI 发出来的。
 
-> **仓库说明**：本插件的维护仓库与唯一安装来源是 [`Wade11s/MistralVibe2API`](https://github.com/Wade11s/MistralVibe2API)，下文凡是指“上游仓库”都指它。文中反复引用的 [`mistralai/mistral-vibe`](https://github.com/mistralai/mistral-vibe) 是 Mistral 官方 CLI 的源码仓库，只用于对照请求形态，**不是**插件的安装来源。历史 README 中的 `handsomezhuzhu/MistralVibe2API` 链接已废弃，请统一改用上面的仓库。
+> **仓库来源**：本项目 **fork 自 [`handsomezhuzhu/MistralVibe2API`](https://github.com/handsomezhuzhu/MistralVibe2API)**（MIT，Copyright © 2026 handsomezhuzhu），并在其代码基础上继续维护（改动见本仓库的提交历史）。**当前维护仓库与唯一安装来源是 [`Wade11s/MistralVibe2API`](https://github.com/Wade11s/MistralVibe2API)**：`magpie plugin add github:Wade11s/MistralVibe2API`。历史 README 里的 `handsomezhuzhu/MistralVibe2API` 安装链接指向 fork 上游，装到的是上游代码，不含本仓库的改动。
+>
+> 文中反复引用的 [`mistralai/mistral-vibe`](https://github.com/mistralai/mistral-vibe) 是 Mistral 官方 CLI 的源码仓库，只用于对照请求形态，**不是**本项目的 fork 来源，也不是插件的安装来源。
 
 ---
 
@@ -109,8 +111,8 @@ Accept: text/event-stream        # 流式时
 
 公开信息拼出来的一致结论：
 
-- Mistral 帮工单明确说 *"the Vibe API key is handled differently than the others as we want to provide higher token and rate limit for using the Vibe CLI"*——Vibe key 是单独的类型。
-- 付费套餐Console 有两条额度：**Included API usage**（约 $30/月）和 **Included Vibe Code usage**（约 $300/月），每月 1 日 UTC 重置；Enterprise 的 Admin usage API 里 `vibe_usage` 与 `chat`/`completion` 也是分开的项。
+- Mistral 在工单里明确说 *"the Vibe API key is handled differently than the others as we want to provide higher token and rate limit for using the Vibe CLI"*——Vibe key 是单独的类型。
+- 付费套餐的 Console 有两条额度：**Included API usage**（约 $30/月）和 **Included Vibe Code usage**（约 $300/月），每月 1 日 UTC 重置；Enterprise 的 Admin usage API 里 `vibe_usage` 与 `chat`/`completion` 也是分开的项。
 - 2026-12-01 起的邮件说明：**按请求来源**分流——非 Mistral 产品发来的用量记到 API 额度。
 
 因此本项目的策略是让转发请求在协议层面与 Vibe CLI 完全一致：
@@ -155,7 +157,7 @@ x-affinity: 01a1e865-62ad-70e0-96bc-ae4d6761bf26
 
 用同一个付费 Vibe key（`plan_type: CHAT`，INDIVIDUAL），每次请求前后读 `/v1/billing/budget`，看哪条池动（2026-11-30）：
 
-| 请求 | Vibe 池（€255） | API 池（€25.5） |
+| 请求 | Vibe 池（€255 ≈ $300） | API 池（€25.5 ≈ $30） |
 | --- | --- | --- |
 | 代理原指纹（SDK UA + `deepseek-v4-1-flash-1017`，无 metadata） | 不动 | **+€0.000634** |
 | 同上，模型名 `mistral-vibe-cli-latest` | 不动 | **+€0.004079** |
@@ -167,6 +169,8 @@ x-affinity: 01a1e865-62ad-70e0-96bc-ae4d6761bf26
 | CLI UA + `metadata: {"call_source":"other"}` | **+€0.000219** | 不动 |
 | 空 UA + CLI 完整 metadata | **+€0.000278** | 不动 |
 | 流式 + CLI UA + CLI 完整 metadata | **+€0.000284** | 不动 |
+
+（该实测账户以 EUR 计价：€255 / €25.5 就是套餐的 $300 / $30 两条池；USD 账户的 `/budget` 直接返回 `300.0` / `30.0`。）
 
 结论：
 
@@ -191,7 +195,7 @@ x-affinity: 01a1e865-62ad-70e0-96bc-ae4d6761bf26
 - Vibe 池（$300）：**$0 变化**
 - API 池（$30）：**+$0.0073**（与按 CLI 公式算出的成本一致）
 
-**结论：反代能让任何 key 在功能上跑通（端点 / UA / 模型名 / metadata 全部接受），但"用量记 Vibe 额度"这个好处只有 Vibe 类型 key 能拿到**——Mistral 先按 key 类型分流（帮工单的说法与上面的实验一致），Vibe key 再按请求体的归属标记分流。所以本项目的正确用法是**接入 Vibe key**（chat.mistral.ai/code/extensions 创建的那种）；API key 接进来功能正常，但计费上没有收益。
+**结论：反代能让任何 key 在功能上跑通（端点 / UA / 模型名 / metadata 全部接受），但"用量记 Vibe 额度"这个好处只有 Vibe 类型 key 能拿到**——Mistral 先按 key 类型分流（工单的说法与上面的实验一致），Vibe key 再按请求体的归属标记分流。所以本项目的正确用法是**接入 Vibe key**（chat.mistral.ai/code/extensions 创建的那种）；API key 接进来功能正常，但计费上没有收益。
 
 实测补充（2026-11，真实 Vibe key）：
 
@@ -265,12 +269,13 @@ cost = (未命中输入 × 输入价 + 命中输入 × 缓存价 + 输出 × 输
 插件把 Vibe key 注册成一个供应商，magpie 网关负责协议转换（Anthropic / Responses / Chat 互转）、多账号、故障切换，插件的 `fetch` 负责把请求改成 Vibe CLI 的指纹后转发。
 
 ```bash
-# 从插件的上游仓库安装（推荐，任何人可用）
+# 从本仓库安装（推荐，任何人可用）
 magpie plugin add github:Wade11s/MistralVibe2API
 
-# 如果之前从 github:handsomezhuzhu/MistralVibe2API 装过，先移除再添加，
-# 否则 magpie plugin update 仍会拉旧仓库
-# magpie plugin rm mistral-vibe-2api
+# 如果之前从 fork 上游 github:handsomezhuzhu/MistralVibe2API 装过，
+# 先移除再添加，否则 magpie plugin update 仍会拉旧仓库。
+# 注意：plugin 子命令认“安装时用的 spec”，不是 npm 包名。
+# magpie plugin rm github:handsomezhuzhu/MistralVibe2API
 
 # 或本地目录就地加载（不改动任何文件）
 magpie plugin add /path/to/MistralVibe2API
@@ -282,7 +287,7 @@ magpie plugin login mistral-vibe
 magpie plugin
 magpie provider test mistral-vibe
 
-# 后续从上游仓库更新
+# 后续更新（从安装时的 spec 拉取）
 magpie plugin update
 ```
 
@@ -290,7 +295,9 @@ magpie plugin update
 
 > 首次添加插件时 magpie 会自动下载 Bun 运行时（约 110MB），之后所有插件都跑在它上面。
 
-插件选项（`magpie plugin options mistral-vibe '<json>'`）：
+登录后的 key 由 magpie 保管在配置目录的 `plugin-auth.json`（mode 600，与 OpenCode 的 `auth.json` 同形）；插件自己不落盘、也不读取其他账号的 key。
+
+插件选项（`magpie plugin options github:Wade11s/MistralVibe2API '<json>'`；这里同样要写安装时的 spec，当前 magpie 不认包名 `mistral-vibe-2api`）：
 
 | 选项 | 说明 |
 | --- | --- |
@@ -311,8 +318,8 @@ Mistral 有两种 key（同一账户下两条额度池）：**Vibe key**（`chat
 
 1. **登录时识别并标注**：`authorize` 调 whoami 判定类型，账号显示为 `vibe · …1f01` / `api · …1LwX`，类型存入 `metadata.keyType`；key 被拒时明确报错，whoami 不可达时按 `unknown` 接纳（不影响使用）
 2. **已有 key 自动补识别**：在插件升级前登录的账号没有 `metadata.keyType`，loader（首次使用）和 usage（额度读取）会调一次 whoami 补判，并写回账号——**每个 key 只问一次 whoami，不是每次读取都问**。写回用快照比对防竞态（识别期间账号被登出/刷新则放弃写入），写入失败不影响当次读取
-2. **usage 报该 key 真正消耗的额度池**：Vibe key 报 Vibe 池，API key 报 API 池；另一个池作为 `aside` 窗口展示（卡片可见、路由不读）
-3. **按 `keyPreference` 决定谁接流量**：
+3. **usage 报该 key 真正消耗的额度池**：Vibe key 报 Vibe 池，API key 报 API 池；另一个池作为 `aside` 窗口展示（卡片可见、路由不读）
+4. **按 `keyPreference` 决定谁接流量**：
    - `vibe`（默认）：Vibe key 的池计数，API key 全 aside（standby）——流量优先走 Vibe 池，**Vibe 池耗尽后自动故障切换到 API key**（窗口 renewal 后自动回来）
    - `api`：反向
    - `quota`：两种 key 各自的池都计数，路由按剩余额度均衡
