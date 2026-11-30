@@ -1,12 +1,14 @@
 # MistralVibe2API
 
-[![CI](https://github.com/handsomezhuzhu/MistralVibe2API/actions/workflows/ci.yml/badge.svg)](https://github.com/handsomezhuzhu/MistralVibe2API/actions/workflows/ci.yml)
+[![CI](https://github.com/Wade11s/MistralVibe2API/actions/workflows/ci.yml/badge.svg)](https://github.com/Wade11s/MistralVibe2API/actions/workflows/ci.yml)
 
 把你的 **Mistral Vibe API key** 变成一个任何第三方 agent 都能用的供应商：一个反代，把请求伪装成官方 Vibe CLI 发出的样子转发给 Mistral。
 
 可以当 **magpie / OpenCode 插件**用（推荐），也可以当**独立反代服务器**用（OpenAI 兼容 + Anthropic 兼容）。
 
 > **背景**：Mistral 通知自 2026-12-01 起，通过非 Mistral 产品（第三方编程工具 / harness）使用 Vibe key 的用量将计入每月的免费 API 额度，而不再计入 Vibe 额度。本项目的思路是：让请求在 Mistral 侧看起来就是官方 Vibe CLI 发出来的。
+
+> **仓库说明**：本插件的维护仓库与唯一安装来源是 [`Wade11s/MistralVibe2API`](https://github.com/Wade11s/MistralVibe2API)，下文凡是指“上游仓库”都指它。文中反复引用的 [`mistralai/mistral-vibe`](https://github.com/mistralai/mistral-vibe) 是 Mistral 官方 CLI 的源码仓库，只用于对照请求形态，**不是**插件的安装来源。历史 README 中的 `handsomezhuzhu/MistralVibe2API` 链接已废弃，请统一改用上面的仓库。
 
 ---
 
@@ -263,8 +265,12 @@ cost = (未命中输入 × 输入价 + 命中输入 × 缓存价 + 输出 × 输
 插件把 Vibe key 注册成一个供应商，magpie 网关负责协议转换（Anthropic / Responses / Chat 互转）、多账号、故障切换，插件的 `fetch` 负责把请求改成 Vibe CLI 的指纹后转发。
 
 ```bash
-# 从 git 仓库安装（推荐，任何人可用）
-magpie plugin add github:handsomezhuzhu/MistralVibe2API
+# 从插件的上游仓库安装（推荐，任何人可用）
+magpie plugin add github:Wade11s/MistralVibe2API
+
+# 如果之前从 github:handsomezhuzhu/MistralVibe2API 装过，先移除再添加，
+# 否则 magpie plugin update 仍会拉旧仓库
+# magpie plugin rm mistral-vibe-2api
 
 # 或本地目录就地加载（不改动任何文件）
 magpie plugin add /path/to/MistralVibe2API
@@ -275,6 +281,9 @@ magpie plugin login mistral-vibe
 # 验证
 magpie plugin
 magpie provider test mistral-vibe
+
+# 后续从上游仓库更新
+magpie plugin update
 ```
 
 之后所有 agent 都可以用 `mistral-vibe/mistral-vibe-cli-latest` 这样的模型 id。
