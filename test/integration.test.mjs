@@ -16,7 +16,7 @@ import http from "node:http";
 import { test } from "node:test";
 
 import plugin from "../index.mjs";
-import { VIBE_SDK_USER_AGENT } from "../src/core.mjs";
+import { DEFAULT_USER_AGENT } from "../src/core.mjs";
 
 const mockClient = {
   auth: { set: async () => {}, remove: async () => {} },
@@ -226,11 +226,30 @@ test("a Vibe key signs in, chats through the loader, and reads its pool", async 
 
     const sent = mock.received.find((r) => r.url === "/v1/chat/completions");
     assert.equal(sent.headers.authorization, "Bearer vibekey");
-    assert.equal(sent.headers["user-agent"], VIBE_SDK_USER_AGENT);
+    assert.equal(sent.headers["user-agent"], DEFAULT_USER_AGENT);
     assert.equal(sent.headers["content-type"], "application/json");
     assert.equal(sent.headers["x-stainless-lang"], undefined);
     assert.equal(sent.headers.origin, undefined);
+    assert.equal(sent.headers["accept-encoding"], "gzip, deflate, br");
     assert.equal(JSON.parse(sent.body).model, "mistral-vibe-cli-latest");
+    // the CLI's attribution rides on the body: it is what bills the Vibe pool
+    assert.equal(JSON.parse(sent.body).metadata.call_source, "vibe_code");
+    assert.equal(JSON.parse(sent.body).metadata.host_kind, "local");
+
+    // the streamed and tooled completions carry it too
+    await loaded.fetch(`${options.upstreamBase}/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "mistral-vibe-cli-latest",
+        messages: [{ role: "user", content: "hi" }],
+        stream: true,
+      }),
+    });
+    assert.equal(
+      JSON.parse(mock.received[mock.received.length - 1].body).metadata.call_source,
+      "vibe_code"
+    );
 
     // a streamed completion keeps the SSE shape and the accept header
     const streamed = await loaded.fetch(`${options.upstreamBase}/chat/completions`, {
@@ -256,6 +275,8 @@ test("a Vibe key signs in, chats through the loader, and reads its pool", async 
       body: JSON.stringify({
         model: "mistral-vibe-cli-latest",
         messages: [{ role: "user", content: "weather?" }],
+        // a client's own metadata is kept beside the attribution
+        metadata: { request_id: "req-7" },
         tools: [
           {
             type: "function",
@@ -270,6 +291,19 @@ test("a Vibe key signs in, chats through the loader, and reads its pool", async 
     const toolReply = await tooled.json();
     assert.equal(toolReply.choices[0].finish_reason, "tool_calls");
     assert.equal(toolReply.choices[0].message.tool_calls[0].function.name, "get_weather");
+    const tooledBody = JSON.parse(mock.received[mock.received.length - 1].body);
+    assert.equal(tooledBody.metadata.request_id, "req-7", "the client's metadata entry is kept");
+    assert.equal(tooledBody.metadata.call_source, "vibe_code");
+    // the full CLI attribution: the plan label whoami gave at login, the
+    // CLI's version, the platform, the session shared by the whole chat
+    assert.equal(tooledBody.metadata.user_plan, "Pro");
+    assert.equal(tooledBody.metadata.version, "3.1.5");
+    assert.equal(tooledBody.metadata.agent_entrypoint, "cli");
+    assert.equal(tooledBody.metadata.call_type, "main_call");
+    assert.match(tooledBody.metadata.session_id, /^[0-9a-f-]{36}$/);
+    assert.equal(mock.received[mock.received.length - 1].headers["x-affinity"], tooledBody.metadata.session_id);
+    // tools go with parallel_tool_calls, as the CLI sends them
+    assert.equal(tooledBody.parallel_tool_calls, true);
 
     // usage: the Vibe pool counts, the API pool only displays
     const usage = await hooks.auth.usage(async () => saved(signedIn));

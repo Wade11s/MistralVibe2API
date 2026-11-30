@@ -3,16 +3,34 @@ import http from "node:http";
 import { test } from "node:test";
 
 import {
+  attributeRequestBody,
+  DEFAULT_CONSOLE_BASE,
+  DEFAULT_USER_AGENT,
   isStreamBody,
   loadConfig,
   mapModel,
   MODELS,
   openAIModelsFromUpstream,
+  platformFacts,
+  prepareUpstreamRequest,
+  pythonJsonStringify,
+  requestIdentity,
   resolveApiKey,
   sanitizeHeaders,
+  terminalEmulatorFromEnv,
   UPSTREAM_BASE,
+  userPlanLabel,
+  uuidFromHash,
+  VIBE_ATTRIBUTION,
+  VIBE_CLI_VERSION,
   VIBE_SDK_USER_AGENT,
+  withVibeAttribution,
+  sessionIdFromHeaders,
+  vibeAttribution,
 } from "../src/core.mjs";
+
+// The User-Agent every forwarded request carries by default.
+const ua = DEFAULT_USER_AGENT;
 
 test("isStreamBody detects stream:true", () => {
   assert.equal(isStreamBody('{"stream":true}'), true);
@@ -44,7 +62,7 @@ test("sanitizeHeaders keeps only the official client fingerprint", () => {
   const headers = sanitizeHeaders(incoming, { apiKey: "vibe-key-123" });
 
   assert.equal(headers.get("authorization"), "Bearer vibe-key-123");
-  assert.equal(headers.get("user-agent"), VIBE_SDK_USER_AGENT);
+  assert.equal(headers.get("user-agent"), ua);
   assert.equal(headers.get("content-type"), "application/json");
   assert.equal(headers.get("accept"), "text/event-stream");
 
@@ -62,10 +80,12 @@ test("sanitizeHeaders keeps only the official client fingerprint", () => {
     "anthropic-version",
     "cookie",
     "content-length",
-    "accept-encoding",
   ]) {
     assert.equal(headers.has(name), false, `${name} must be stripped`);
   }
+  // the client's accept-encoding is not forwarded either: the CLI's own
+  // value is sent in its place
+  assert.equal(headers.get("accept-encoding"), "gzip, deflate, br");
 });
 
 test("sanitizeHeaders picks Accept from the body when the client sent none", () => {
@@ -95,7 +115,7 @@ test("sanitizeHeaders accepts Headers instances (the magpie fetch shape)", () =>
   });
   const headers = sanitizeHeaders(incoming, { apiKey: "new-key" });
   assert.equal(headers.get("authorization"), "Bearer new-key");
-  assert.equal(headers.get("user-agent"), VIBE_SDK_USER_AGENT);
+  assert.equal(headers.get("user-agent"), ua);
   assert.equal(headers.get("content-type"), "application/json");
 });
 
@@ -167,9 +187,13 @@ test("the catalog ships the Vibe CLI wire names", () => {
 test("loadConfig reads env with sane defaults", () => {
   const config = loadConfig({});
   assert.equal(config.upstreamBase, UPSTREAM_BASE);
-  assert.equal(config.userAgent, VIBE_SDK_USER_AGENT);
+  assert.equal(config.userAgent, ua);
   assert.equal(config.apiKey, null);
   assert.equal(config.allowClientKey, false);
+  assert.equal(config.fidelity, true);
+  assert.equal(config.clientName, undefined);
+  assert.equal(config.terminalEmulator, undefined);
+  assert.equal(config.consoleBase, DEFAULT_CONSOLE_BASE);
 
   const custom = loadConfig({
     MISTRAL_API_KEY: "k",
@@ -177,16 +201,338 @@ test("loadConfig reads env with sane defaults", () => {
     VIBE_EXTRA_HEADERS: '{"x-tenant":"acme"}',
     ALLOW_CLIENT_KEY: "1",
     MODEL_MAP: '{"fast":"deepseek-v4-1-flash-1017"}',
+    MISTRAL_CONSOLE_BASE: "http://127.0.0.1:9999",
+    VIBE_FIDELITY: "0",
+    VIBE_CLIENT_NAME: "vibe_acp",
+    VIBE_CLIENT_VERSION: "9.9",
+    VIBE_TERMINAL_EMULATOR: "iterm2",
   });
   assert.equal(custom.apiKey, "k");
   assert.equal(custom.userAgent, "ua/1.0");
   assert.deepEqual(custom.extraHeaders, { "x-tenant": "acme" });
   assert.equal(custom.allowClientKey, true);
   assert.deepEqual(custom.modelMap, { fast: "deepseek-v4-1-flash-1017" });
+  assert.equal(custom.consoleBase, "http://127.0.0.1:9999");
+  assert.equal(custom.fidelity, false);
+  assert.equal(loadConfig({ VIBE_FIDELITY: "false" }).fidelity, false);
+  assert.equal(loadConfig({ VIBE_FIDELITY: "off" }).fidelity, false);
+  assert.equal(loadConfig({ VIBE_FIDELITY: "yes" }).fidelity, true);
+  assert.equal(custom.clientName, "vibe_acp");
+  assert.equal(custom.clientVersion, "9.9");
+  assert.equal(custom.terminalEmulator, "iterm2");
 });
 
 test("UPSTREAM_BASE points at the official Vibe endpoint", () => {
   assert.equal(UPSTREAM_BASE, "https://api.mistral.ai/v1");
+});
+
+/* --------------------- Vibe CLI request shape --------------------- */
+
+test("the default User-Agent is the Vibe CLI's own, not the SDK's", () => {
+  // The CLI wraps the mistralai SDK in its own httpx client and sets
+  // `mistral-client-python/Mistral-Vibe/<version>` over the SDK's header
+  // (vibe/utils/http.py get_user_agent, sent as the SDK's http_headers).
+  assert.equal(ua, `mistral-client-python/Mistral-Vibe/${VIBE_CLI_VERSION}`);
+  assert.notEqual(ua, VIBE_SDK_USER_AGENT);
+  assert.match(VIBE_SDK_USER_AGENT, /^speakeasy-sdk\/python /);
+});
+
+test("sanitizeHeaders advertises what the CLI's httpx2 client does, and carries x-affinity", () => {
+  const incoming = { "accept-encoding": "gzip, br, zstd", "content-type": "application/json" };
+  const headers = sanitizeHeaders(incoming, { apiKey: "k", affinity: "3f2a9c1e-7b4d-4c6e-9a1b-2d3e4f5a6b7c" });
+  // gzip, deflate and br (httpx2 with brotli, the CLI's dependency), no zstd
+  assert.equal(headers.get("accept-encoding"), "gzip, deflate, br");
+  assert.equal(headers.get("x-affinity"), "3f2a9c1e-7b4d-4c6e-9a1b-2d3e4f5a6b7c");
+  assert.equal(sanitizeHeaders({}, { apiKey: "k" }).has("x-affinity"), false);
+});
+
+test("userPlanLabel names the plan as the CLI does", () => {
+  assert.equal(userPlanLabel("CHAT", "INDIVIDUAL"), "Pro");
+  assert.equal(userPlanLabel("CHAT", "free"), "Free");
+  assert.equal(userPlanLabel("CHAT", "EDU"), "Student");
+  assert.equal(userPlanLabel("CHAT", "TEAM"), "Team");
+  assert.equal(userPlanLabel("MISTRAL_CODE", "E"), "Code Enterprise");
+  assert.equal(userPlanLabel("API", "FREE-TIER"), "Free API");
+  assert.equal(userPlanLabel("API", "PAYG"), "PAYG API");
+  assert.equal(userPlanLabel("API", ""), null);
+  assert.equal(userPlanLabel(undefined, undefined), null);
+});
+
+test("platformFacts reports os, arch and os_version the way platform.py does", () => {
+  const plist = "<plist><dict><key>ProductVersion</key>\n\t<string>27.2.1</string></dict></plist>";
+  const mac = platformFacts({ platform: "darwin", arch: "arm64", release: "27.2.0", readFileSync: () => plist });
+  assert.deepEqual(mac, { os: "darwin", arch: "arm64", os_version: "27.2.1" });
+  // without the plist, the kernel version stands in (Darwin 24.3.0 was macOS 15.3)
+  const fallback = platformFacts({ platform: "darwin", arch: "arm64", release: "24.3.0", readFileSync: () => { throw new Error("ENOENT"); } });
+  assert.equal(fallback.os_version, "15.3");
+  const linux = platformFacts({
+    platform: "linux",
+    arch: "x64",
+    release: "6.8.0",
+    readFileSync: (path) => (path === "/etc/os-release" ? 'ID=ubuntu\nVERSION_ID="24.04"\n' : ""),
+  });
+  assert.deepEqual(linux, { os: "linux", arch: "x86_64", os_version: "24.04" });
+  assert.equal(platformFacts({ platform: "win32", arch: "x64", release: "10.0.22631" }).os, "windows");
+  // the machine this runs on, by default
+  assert.equal(platformFacts().os, { darwin: "darwin", linux: "linux", win32: "windows" }[process.platform] ?? process.platform);
+});
+
+test("terminalEmulatorFromEnv reads the terminal as the TUI does", () => {
+  assert.equal(terminalEmulatorFromEnv({ TERM_PROGRAM: "iTerm.app" }), "iterm2");
+  assert.equal(terminalEmulatorFromEnv({ TERM_PROGRAM: "Apple_Terminal" }), "apple_terminal");
+  assert.equal(terminalEmulatorFromEnv({ TERM_PROGRAM: "vscode" }), "vscode");
+  assert.equal(terminalEmulatorFromEnv({ TERM_PROGRAM: "vscode", VSCODE_PID: "1" }), "vscode");
+  assert.equal(terminalEmulatorFromEnv({ TERM_PROGRAM: "Cursor" }), "cursor");
+  assert.equal(terminalEmulatorFromEnv({ TERM_PROGRAM: "WezTerm" }), "wezterm");
+  assert.equal(terminalEmulatorFromEnv({ WT_SESSION: "1" }), "windows_terminal");
+  assert.equal(terminalEmulatorFromEnv({ TERMINAL_EMULATOR: "JetBrains-JediTerm" }), "jetbrains");
+  assert.equal(terminalEmulatorFromEnv({ GHOSTTY_RESOURCES_DIR: "/x" }), "ghostty");
+  assert.equal(terminalEmulatorFromEnv({ KITTY_WINDOW_ID: "1" }), "kitty");
+  assert.equal(terminalEmulatorFromEnv({ ALACRITTY_SOCKET: "/tmp/a" }), "alacritty");
+  assert.equal(terminalEmulatorFromEnv({ TERM_PROGRAM: "Hyper" }), "hyper");
+  assert.equal(terminalEmulatorFromEnv({ HOME: "/x", PATH: "/bin" }), "unknown");
+  assert.equal(terminalEmulatorFromEnv({}), "unknown");
+});
+
+test("sessionIdFromHeaders reads the session a gateway passed, by any of its names", () => {
+  assert.equal(sessionIdFromHeaders({ "x-magpie-session": "01a1e865-62ad-70e0-96bc-ae4d6761bf26" }), "01a1e865-62ad-70e0-96bc-ae4d6761bf26");
+  assert.equal(sessionIdFromHeaders({ "x-session-affinity": "session-abc123" }), "session-abc123");
+  assert.equal(sessionIdFromHeaders({ "x-session-id": "abcdef12" }), "abcdef12");
+  assert.equal(sessionIdFromHeaders({ session_id: "abcdef12" }), "abcdef12");
+  // magpie's own header wins over the agent's
+  assert.equal(
+    sessionIdFromHeaders({ "x-magpie-session": "magpie-session-1", "x-session-affinity": "agent-session-1" }),
+    "magpie-session-1"
+  );
+  // a Headers instance, as a Request carries
+  assert.equal(sessionIdFromHeaders(new Headers({ "X-Session-Affinity": "from-headers" })), "from-headers");
+  // nothing usable: too short, empty, or absent
+  for (const headers of [{}, { "x-session-id": "short" }, { "x-session-affinity": "  " }, undefined]) {
+    assert.equal(sessionIdFromHeaders(headers), null);
+  }
+});
+
+test("uuidFromHash is a stable, well-formed v4 UUID", () => {
+  const a = uuidFromHash("a", "b");
+  assert.equal(a, uuidFromHash("a", "b"));
+  assert.notEqual(a, uuidFromHash("a", "c"));
+  assert.match(a, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+});
+
+test("requestIdentity names the session and the turn as the CLI's loop does", () => {
+  const messages = [
+    { role: "system", content: "sys" },
+    { role: "user", content: "fix the bug" },
+    { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "bash", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "c1", name: "bash", content: "output" },
+  ];
+  const followUp = requestIdentity(messages);
+  assert.equal(followUp.callType, "secondary_call", "a tool result precedes the request");
+  assert.equal(followUp.messageId, uuidFromHash("vibe-message", "1", "fix the bug"));
+
+  // the first request of the turn is the main call, with the same message id
+  const main = requestIdentity(messages.slice(0, 2));
+  assert.equal(main.callType, "main_call");
+  assert.equal(main.messageId, followUp.messageId);
+
+  // the session is the conversation's own unless the gateway named one
+  assert.equal(main.sessionId, followUp.sessionId);
+  assert.equal(main.sessionId, uuidFromHash("vibe-session", "1", "fix the bug"));
+  assert.equal(requestIdentity(messages, "from-gateway-1").sessionId, "from-gateway-1");
+
+  // a session whose opening differs is another session; a later turn keeps it
+  assert.notEqual(requestIdentity([{ role: "user", content: "other" }]).sessionId, main.sessionId);
+  const later = messages.concat([{ role: "user", content: "thanks" }]);
+  assert.equal(requestIdentity(later).sessionId, main.sessionId);
+  assert.equal(requestIdentity(later).messageId, uuidFromHash("vibe-message", "4", "thanks"));
+  assert.equal(requestIdentity(later).callType, "main_call");
+
+  // content that comes in parts is read; nothing to go on leaves message_id out
+  assert.equal(requestIdentity([{ role: "user", content: [{ type: "text", text: "hello" }] }]).messageId, uuidFromHash("vibe-message", "0", "hello"));
+  assert.equal(requestIdentity([]).messageId, null);
+  assert.equal(requestIdentity([]).callType, "main_call");
+});
+
+test("vibeAttribution is TelemetryRequestMetadata in its serialisation order", () => {
+  const attribution = vibeAttribution({
+    identity: { sessionId: "s-1", messageId: "m-1", callType: "secondary_call" },
+    userPlan: "Pro",
+    facts: { os: "darwin", arch: "arm64", os_version: "27.2.1" },
+  });
+  assert.deepEqual(Object.keys(attribution), [
+    "agent_entrypoint", "agent_version", "client_name", "client_version",
+    "os", "arch", "os_version", "version", "terminal_emulator", "session_id",
+    "user_plan",
+    "call_type", "call_source", "host_kind", "message_id",
+  ]);
+  assert.deepEqual(attribution, {
+    agent_entrypoint: "cli",
+    agent_version: "3.1.5",
+    client_name: "vibe",
+    client_version: "3.1.5",
+    os: "darwin",
+    arch: "arm64",
+    os_version: "27.2.1",
+    version: "3.1.5",
+    terminal_emulator: "unknown",
+    session_id: "s-1",
+    user_plan: "Pro",
+    call_type: "secondary_call",
+    call_source: "vibe_code",
+    host_kind: "local",
+    message_id: "m-1",
+  });
+  // None fields are dropped, as model_dump(exclude_none=True) drops them
+  const bare = vibeAttribution({
+    identity: { sessionId: "s-1", messageId: null, callType: "main_call" },
+    facts: { os: "linux", arch: "x86_64", os_version: null },
+  });
+  assert.equal("message_id" in bare, false);
+  assert.equal("user_plan" in bare, false);
+  assert.equal("os_version" in bare, false);
+  // the client and terminal are configurable
+  assert.equal(vibeAttribution({ clientName: "vibe_acp", clientVersion: "9.9", terminalEmulator: "iterm2" }).client_name, "vibe_acp");
+  assert.equal(vibeAttribution({ terminalEmulator: "iterm2" }).terminal_emulator, "iterm2");
+});
+
+test("withVibeAttribution gives a chat body the CLI's shape", () => {
+  const body = {
+    stream_options: { include_usage: true },
+    model: "mistral-vibe-cli-latest",
+    messages: [{ role: "user", content: "hi" }],
+    stream: true,
+    tools: [{ type: "function", function: { name: "bash", parameters: { type: "object" } } }],
+    metadata: { request_id: "req-7" },
+    temperature: 0.2,
+    max_tokens: 4096,
+  };
+  const out = withVibeAttribution(body, { identity: { sessionId: "s", messageId: "m", callType: "main_call" } });
+  // the SDK's field order, whatever order the client used
+  assert.deepEqual(Object.keys(out), ["model", "messages", "temperature", "max_tokens", "stream", "metadata", "tools", "parallel_tool_calls"]);
+  // the CLI never sends stream_options, and sends its tools with parallel_tool_calls
+  assert.equal("stream_options" in out, false);
+  assert.equal(out.parallel_tool_calls, true);
+  // the client's metadata entries stay beside the attribution
+  assert.equal(out.metadata.request_id, "req-7");
+  assert.equal(out.metadata.call_source, "vibe_code");
+  assert.equal(out.metadata.session_id, "s");
+  // the input is not mutated
+  assert.equal(body.metadata.request_id, "req-7");
+  assert.equal(body.metadata.call_source, undefined);
+  assert.equal("parallel_tool_calls" in body, false);
+});
+
+test("withVibeAttribution keeps the client's call_source, drops empty tools, and knows SDK fields", () => {
+  const own = withVibeAttribution({ model: "m", metadata: { call_source: "acp" } });
+  assert.equal(own.metadata.call_source, "acp");
+  assert.equal(own.metadata.call_type, "main_call");
+
+  const noTools = withVibeAttribution({ model: "m", tools: [] });
+  assert.equal("tools" in noTools, false);
+  assert.equal("parallel_tool_calls" in noTools, false);
+
+  const kept = withVibeAttribution({ model: "m", tools: [], parallel_tool_calls: false, tools_extra: 1 });
+  assert.equal(kept.parallel_tool_calls, false);
+
+  // reasoning_effort sits where the SDK puts it, after parallel_tool_calls;
+  // a field the SDK does not know follows the known ones
+  const ordered = withVibeAttribution({ z_unknown: 1, reasoning_effort: "medium", model: "m", x_alien: 2 });
+  assert.deepEqual(Object.keys(ordered), ["model", "metadata", "reasoning_effort", "z_unknown", "x_alien"]);
+});
+
+test("withVibeAttribution with fidelity off adds only the bare attribution", () => {
+  const out = withVibeAttribution({ model: "m", stream_options: {} }, { fidelity: false });
+  assert.deepEqual(out.metadata, { ...VIBE_ATTRIBUTION });
+  assert.equal("stream_options" in out, true, "nothing else is touched");
+  // a caller that attributed the request itself is left alone
+  const own = { model: "m", metadata: { call_source: "acp" } };
+  assert.equal(withVibeAttribution(own, { fidelity: false }), own);
+});
+
+test("withVibeAttribution passes non-object bodies through, and replaces a metadata Mistral rejects", () => {
+  for (const value of [null, undefined, "text", 7, ["a"], true]) {
+    assert.equal(withVibeAttribution(value), value);
+    assert.equal(withVibeAttribution(value, { fidelity: false }), value);
+  }
+  // Mistral types metadata as Dict[str, str]: a string or a list is a 400
+  // upstream, so the CLI's attribution takes its place
+  for (const metadata of ["not-an-object", ["call_source"], 7]) {
+    const body = withVibeAttribution({ model: "m", metadata }, { fidelity: false });
+    assert.deepEqual(body.metadata, { ...VIBE_ATTRIBUTION });
+  }
+});
+
+test("pythonJsonStringify writes JSON the way json.dumps does", () => {
+  assert.equal(pythonJsonStringify({ b: 1, a: "x" }), '{"b":1,"a":"x"}');
+  assert.equal(pythonJsonStringify({ s: "中文" }), '{"s":"\\u4e2d\\u6587"}');
+  assert.equal(pythonJsonStringify({ e: "😀" }), '{"e":"\\ud83d\\ude00"}', "a surrogate pair as two escapes");
+  assert.equal(pythonJsonStringify({ del: "\u007f", tab: "\t", q: '"/\\' }), '{"del":"\\u007f","tab":"\\t","q":"\\"/\\\\"}');
+  assert.equal(pythonJsonStringify({ ascii: "ok / <tag> \u2028" }), '{"ascii":"ok / <tag> \\u2028"}');
+  // the original text is recoverable
+  assert.deepEqual(JSON.parse(pythonJsonStringify({ s: "中文 😀", n: 1.5 })), { s: "中文 😀", n: 1.5 });
+});
+
+test("attributeRequestBody reshapes JSON bodies on chat completions only", () => {
+  const chat = "https://api.mistral.ai/v1/chat/completions";
+  const text = JSON.stringify({ stream: true, messages: [{ role: "user", content: "hi" }], model: "mistral-vibe-cli-latest", stream_options: { include_usage: true } });
+
+  // a string body comes back a string in the CLI's shape and encoding
+  const outText = attributeRequestBody(text, chat);
+  assert.equal(typeof outText, "string");
+  assert.match(outText, /^\{"model":"mistral-vibe-cli-latest","messages":/, "SDK field order, compact");
+  assert.equal(JSON.parse(outText).stream, true);
+  assert.equal(JSON.parse(outText).metadata.call_source, "vibe_code");
+  assert.equal("stream_options" in JSON.parse(outText), false);
+
+  // a byte body (what some runtimes hand fetch) comes back bytes
+  const bytes = new TextEncoder().encode(text);
+  const outBytes = attributeRequestBody(bytes, chat);
+  assert.ok(outBytes instanceof Uint8Array);
+  assert.equal(JSON.parse(new TextDecoder().decode(outBytes)).metadata.call_source, "vibe_code");
+  // an ArrayBuffer too
+  const outBuf = attributeRequestBody(new TextEncoder().encode(text).buffer, chat);
+  assert.ok(outBuf instanceof Uint8Array);
+
+  // a stream fetch was handed is not touched (the caller buffers it first)
+  const stream = new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode(text)) });
+  assert.equal(attributeRequestBody(stream, chat), stream);
+
+  // anything that is not a JSON object is handed back as the same reference
+  for (const same of ["not json", "[1,2]", "\"str\"", "", undefined, null, 42, "{}"]) {
+    // "{}" is an object: it does gain the attribution; the rest do not
+    if (same !== "{}") assert.equal(attributeRequestBody(same, chat), same);
+  }
+
+  // only chat completions carry it
+  for (const url of ["https://api.mistral.ai/v1/models", "https://api.mistral.ai/v1/embeddings", "https://api.mistral.ai/v1/chat/completions/other", undefined]) {
+    assert.equal(attributeRequestBody(text, url), text);
+  }
+
+  // invalid UTF-8 is not a JSON body: the original bytes must survive
+  const binary = Buffer.from([0x80, 0xff, 0x41]);
+  assert.equal(attributeRequestBody(binary, chat), binary);
+  assert.equal(attributeRequestBody(binary, "https://api.mistral.ai/v1/upload"), binary);
+
+  // a region endpoint or a local mock work the same
+  assert.match(attributeRequestBody(text, "http://127.0.0.1:8317/v1/chat/completions?x=1"), /"call_source":"vibe_code"/);
+});
+
+test("prepareUpstreamRequest also names the session, from the gateway or the conversation", () => {
+  const chat = "https://api.mistral.ai/v1/chat/completions";
+  const text = JSON.stringify({ model: "m", messages: [{ role: "user", content: "fix the bug" }] });
+  const derived = prepareUpstreamRequest(text, chat, {});
+  assert.equal(derived.sessionId, uuidFromHash("vibe-session", "0", "fix the bug"));
+  assert.equal(JSON.parse(derived.body).metadata.session_id, derived.sessionId);
+  assert.equal(JSON.parse(derived.body).metadata.message_id, uuidFromHash("vibe-message", "0", "fix the bug"));
+
+  const given = prepareUpstreamRequest(text, chat, { sessionId: "from-gateway" });
+  assert.equal(given.sessionId, "from-gateway");
+  assert.equal(JSON.parse(given.body).metadata.session_id, "from-gateway");
+
+  // other endpoints and shapes: the body as it came, the session as given
+  assert.equal(prepareUpstreamRequest(text, "https://api.mistral.ai/v1/models", { sessionId: "s" }).body, text);
+  assert.equal(prepareUpstreamRequest("not json", chat, {}).body, "not json");
+  assert.equal(prepareUpstreamRequest(text, chat, {}).sessionId, derived.sessionId);
 });
 
 /* ------------------------- billing & cost ------------------------- */

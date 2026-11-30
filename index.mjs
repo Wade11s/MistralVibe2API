@@ -4,9 +4,10 @@
  * Turns a Mistral Vibe API key into a provider every agent can use. Each
  * request is forwarded to Mistral's official Vibe endpoint
  * (https://api.mistral.ai/v1/chat/completions) with the fingerprint of the
- * Vibe CLI itself: the same bearer key and the same User-Agent as the
- * mistralai Python SDK the CLI ships, with every header that could name the
- * calling harness stripped.
+ * Vibe CLI itself: the same bearer key, the same User-Agent as the CLI sets
+ * over the mistralai SDK, the CLI's attribution (metadata.call_source) on the
+ * body — which is what bills the Vibe allowance rather than the API one —
+ * and with every header that could name the calling harness stripped.
  *
  * Every account's key is typed — Vibe key or API key — at login and, for
  * accounts that predate the typing, on first use: the type is written back
@@ -20,16 +21,22 @@
  */
 
 import {
+  carriesAttribution,
+  prepareUpstreamRequest,
   budgetToWindows,
   DEFAULT_CONSOLE_BASE,
   fetchBilling,
   identifyKey,
+  isStreamBody,
   loadConfig,
   MODELS,
   openAIModelsFromUpstream,
   poolForKeyType,
   sanitizeHeaders,
+  sessionIdFromHeaders,
+  terminalEmulatorFromEnv,
   UPSTREAM_BASE,
+  userPlanLabel,
   vibeCatalogFromUpstream,
 } from "./src/core.mjs";
 
@@ -49,6 +56,12 @@ function resolveOptions(options = {}) {
     extraHeaders: options.extraHeaders,
     usageUrl: options.usageUrl,
     keyPreference: preference,
+    // the request shape (see withVibeAttribution in src/core.mjs): the full
+    // CLI attribution by default, the bare one with fidelity=false
+    fidelity: options.fidelity !== false,
+    clientName: options.clientName,
+    clientVersion: options.clientVersion,
+    terminalEmulator: options.terminalEmulator,
   };
 }
 
@@ -189,14 +202,53 @@ const MistralVibePlugin = async (input, options = {}) => {
           baseURL: opts.upstreamBase,
           apiKey,
           async fetch(input, init) {
-            const url = typeof input === "string" ? input : input.url;
-            const headers = sanitizeHeaders(init?.headers, {
+            const url = typeof input === "string" || input instanceof URL ? String(input) : input.url;
+            const clientHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
+            const headers = sanitizeHeaders(clientHeaders, {
               apiKey,
               userAgent: opts.userAgent,
               extraHeaders: opts.extraHeaders,
               body: init?.body,
             });
-            return fetch(url, { ...init, headers });
+
+            // Only a chat completion needs its body read. Anything else —
+            // models, billing, binary uploads — goes out byte-for-byte, with
+            // the Request's own body and the caller's duplex setting intact.
+            if (!carriesAttribution(url)) {
+              if (input instanceof Request && init?.body == null) {
+                return fetch(input, { ...init, headers });
+              }
+              return fetch(url, { ...init, headers });
+            }
+
+            // magpie hands the body in init; a Request carries its own, and
+            // either may come as a stream, which can only be read once.
+            let body = init?.body;
+            if (body == null && input instanceof Request && input.body != null) {
+              body = await new Response(input.body).text();
+            }
+            if (body instanceof ReadableStream) body = await new Response(body).text();
+            // A chat completion goes out in the Vibe CLI's shape: its
+            // attribution on the body (without call_source Mistral bills the
+            // API allowance), its field order and encoding, no stream_options.
+            // The session is the one the gateway passed, else the
+            // conversation's own; it rides as x-affinity as the CLI sends it.
+            const { body: forwarded, sessionId } = prepareUpstreamRequest(body, url, {
+              fidelity: opts.fidelity,
+              userPlan: userPlanLabel(auth.metadata?.planType, auth.metadata?.planName),
+              clientName: opts.clientName,
+              clientVersion: opts.clientVersion,
+              terminalEmulator: opts.terminalEmulator ?? terminalEmulatorFromEnv(),
+              sessionId: sessionIdFromHeaders(clientHeaders) ?? undefined,
+            });
+            headers.set("accept", isStreamBody(forwarded) ? "text/event-stream" : "application/json");
+            if (sessionId) headers.set("x-affinity", sessionId);
+            return fetch(url, {
+              ...init,
+              method: init?.method ?? input?.method,
+              headers,
+              body: forwarded,
+            });
           },
         };
       },
