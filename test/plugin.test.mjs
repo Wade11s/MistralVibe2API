@@ -11,6 +11,14 @@ const mockClient = {
   config: { get: async () => ({}) },
 };
 
+/**
+ * The billing reset in the fixtures: relative, so the fixtures keep describing
+ * a live allowance instead of a date that has already passed. A past reset_at
+ * makes budgetToWindows leave `span` undefined on purpose.
+ */
+const RESET_AT = new Date(Date.now() + 12 * 24 * 3600 * 1000).toISOString();
+
+
 test("plugin default export exposes id and server", () => {
   assert.equal(plugin.id, "mistral-vibe");
   assert.equal(typeof plugin.server, "function");
@@ -503,14 +511,14 @@ function startAccountMock({ planType = "CHAT", budget = true } = {}) {
               usage_percentage: 13.92,
               initial_budget: 300,
               currency: "USD",
-              reset_at: "2026-12-01T00:00:00Z",
+              reset_at: RESET_AT,
               payg_enabled: false,
             },
             api_budget: {
               usage_percentage: 0.92,
               initial_budget: 30,
               currency: "USD",
-              reset_at: "2026-12-01T00:00:00Z",
+              reset_at: RESET_AT,
               payg_enabled: false,
             },
           })
@@ -544,7 +552,8 @@ test("usage hook reads the billing API and reports both pools", async () => {
     assert.equal(vibe.used, 13.92);
     assert.equal(vibe.limit, 300);
     assert.equal(vibe.amount, 41.76);
-    assert.equal(vibe.resetsAt, "2026-12-01T00:00:00Z");
+    assert.equal(vibe.resetsAt, RESET_AT);
+    assert.ok(vibe.span > 0, "a future reset has a countdown");
     assert.equal(api.name, "API");
     assert.equal(api.limit, 30);
   } finally {
@@ -785,7 +794,17 @@ test("provider.models falls back to /v1/models when the catalog 404s", async () 
     req.on("end", () => {
       if (req.url === "/v1/models") {
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ data: [{ id: "mistral-medium-latest" }, { id: "brand-new" }] }));
+        res.end(
+          JSON.stringify({
+            data: [
+              { id: "mistral-medium-latest" },
+              { id: "brand-new", max_context_length: 65536 },
+              // the API surface's non-chat half: it must not reach the list
+              { id: "mistral-embed", capabilities: { completion_chat: false } },
+              { id: "voxtral-mini-tts-2603", capabilities: { completion_chat: false } },
+            ],
+          })
+        );
         return;
       }
       res.writeHead(404);
@@ -804,6 +823,9 @@ test("provider.models falls back to /v1/models when the catalog 404s", async () 
     );
     assert.ok(models["mistral-medium-latest"]);
     assert.equal(models["brand-new"].name, "brand-new");
+    assert.equal(models["brand-new"].limit.context, 65536);
+    assert.equal(models["mistral-embed"], undefined);
+    assert.equal(models["voxtral-mini-tts-2603"], undefined);
   } finally {
     upstream.close();
   }

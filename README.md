@@ -92,6 +92,8 @@ Accept: text/event-stream        # 流式时
 
 线报模型名决定的是**限流档**（`mistral-vibe-cli-latest` 回 `x-ratelimit-limit-*` 2000 req/min、1M tokens/min，通用模型名回 1333 req/min、10M tokens/min），**不决定计量归属**（实测两种模型名在没有 `metadata.call_source` 时都记 API 池，见下文）。代理默认仍优先使用 `mistral-vibe-cli-*` 系列名字，与 CLI 的线报一致。
 
+同理，模型"在不在 Vibe 表面"也只影响能不能调、走哪档限流，**不影响记哪条池**：2026-12-02 用 Vibe key 复测，把 `codestral-2508`（只在 `/v1/models` 里、Vibe 表面之外）带上 CLI 归属标记发一次，`vibe_budget` 上涨、`api_budget` 保持 0%。
+
 ### Vibe 表面目录全貌（实测 6 条）
 
 `GET /v1/model-catalog?surface=vibe-code` 只返回 Vibe 表面可用的模型（对比 `/v1/models` 的 63 个通用模型）：
@@ -350,6 +352,8 @@ magpie group list                     # 查看含 mistral-vibe 模型的分组�
 
 模型列表：插件启动时带一份静态目录，严格对齐 Vibe 表面（`mistral-vibe-cli-latest` 等 CLI 线报名 + 目录里的 6 个模型），登录后先向上游 `/v1/model-catalog?surface=vibe-code`（CLI 同款目录）合并账号实际可用的模型，失败再退 `/v1/models`，再失败用静态目录。
 
+`/v1/models` 这一层只保留**能接 chat completion 的模型**（`capabilities.completion_chat`，实测 63 个里 37 个；缺 capabilities 时按 id 里的 `embed`/`ocr`/`tts`/`transcribe`/`moderation`/`rerank`/`fim` 等标记判断），并且从条目里读真实的 `max_context_length`、`name`、`function_calling`/`reasoning`/`vision`：上游写明的能力**双向生效**（`false` 会推翻静态目录的说法），静态目录只补上游没说的部分（目录里已有的模型保留手写的中文名与输出上限）。embedding、OCR、TTS、转写这些 id 一旦被路由选中只会让请求失败，不该出现在给 agent 挑的列表里。
+
 ## 方案二：独立反代服务器
 
 零依赖（Node ≥ 18），同时讲 **OpenAI** 和 **Anthropic** 两种协议：
@@ -366,7 +370,7 @@ MISTRAL_API_KEY=你的Vibekey node src/server.mjs
 | `POST /v1/chat/completions` | OpenAI 兼容，流式原样透传 |
 | `POST /v1/messages` | Anthropic 兼容（Claude Code 用），自动转成 chat completions 再转回 Anthropic SSE |
 | `POST /v1/messages/count_tokens` | 本地估算，不打扰上游 |
-| `GET /v1/models` | 透传上游列表，失败时回退静态目录 |
+| `GET /v1/models` | 透传上游列表（只留能接 chat completion 的条目，条目字段原样），失败时回退静态目录 |
 | `GET /usage` | 本地累计统计（按模型：请求数、token、缓存命中、推理 token、成本）+ 实时 billing（额度/套餐） |
 | `GET /health` | 健康检查 |
 

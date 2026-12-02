@@ -588,9 +588,13 @@ export function resolveApiKey(clientHeaders, config) {
  * serves, plus the `mistral-vibe-cli-*` wire names the CLI itself sends — the
  * harness's LocalModelRoute default is `mistral-vibe-cli-latest`, an alias of
  * mistral-medium-latest). Models outside the Vibe surface (codestral,
- * ministral, pixtral, …) are deliberately absent: they route on the API
- * surface and would bill the API allowance. After sign-in the plugin merges
- * the account's live catalog over this list anyway.
+ * ministral, pixtral, …) are deliberately absent because the CLI never routes
+ * to them and they answer on a different rate-limit tier — not because of
+ * billing: metering follows `metadata.call_source`, not the model name
+ * (measured 2026-12-02 with a Vibe key: `codestral-2508`, which is absent
+ * from this list, moved `vibe_budget` and left `api_budget` at 0% when
+ * called with the CLI's attribution). After sign-in the plugin merges the
+ * account's live catalog over this list anyway.
  */
 export const MODELS = {
   "mistral-vibe-cli-latest": {
@@ -660,22 +664,80 @@ export const MODELS = {
   },
 };
 
-/** Model ids that accept an Anthropic-style vision attachment. */
+/**
+ * Id markers of the non-chat families `/v1/models` also lists: embeddings,
+ * moderation, OCR, TTS, transcription, realtime audio, rerankers, FIM-only
+ * code models. Used only for entries that arrive without a `capabilities`
+ * block, which the live endpoint always sends.
+ */
+const NON_CHAT_ID =
+  /(?:^|[-_])(?:embed|embeddings?|moderation|ocr|tts|transcribe|transcription|realtime|audio|speech|rerank(?:er)?|fim)(?:$|[-_])/i;
+
+/**
+ * Whether an upstream `/v1/models` entry answers chat completions.
+ *
+ * `/v1/models` is the whole API surface — 63 ids with a Vibe key, of which
+ * only 37 can take a chat completion. The rest (embed, moderation, OCR, TTS,
+ * transcription, realtime) are useless to an agent and dangerous in a list a
+ * router picks from: choosing one fails the request. `capabilities.completion_chat`
+ * is the endpoint's own answer, so it decides; the id markers are only the
+ * fallback for entries that omit the block.
+ */
+export function servesChat(model) {
+  const caps = model?.capabilities;
+  if (caps && typeof caps.completion_chat === "boolean") return caps.completion_chat;
+  const id = typeof model?.id === "string" ? model.id : "";
+  return !NON_CHAT_ID.test(id);
+}
+
+/**
+ * Build a model list from `GET /v1/models`.
+ *
+ * Only chat-capable entries are kept (see servesChat), and each one is read
+ * from the endpoint itself where it says something the static catalog does
+ * not: context window, label, and the chat capabilities (tools, reasoning,
+ * vision) — the static entries only fill in what upstream leaves out, so a
+ * model added on Mistral's side arrives with its real limits instead of a
+ * 131072 guess.
+ *
+ * A capability upstream states explicitly wins in **both** directions, also
+ * for models the static catalog knows: `/v1/models` is the same surface the
+ * requests go to, so a stale hand-written table must not claim tools,
+ * reasoning or vision that the endpoint has since dropped.
+ */
 export function openAIModelsFromUpstream(data, baseModels) {
   const base = baseModels ?? MODELS;
   const out = {};
   for (const model of data?.data ?? []) {
     const id = model?.id;
     if (typeof id !== "string" || !id) continue;
-    const known = base[id];
-    out[id] = known
-      ? { ...known, id }
+    if (!servesChat(model)) continue;
+    const caps = model?.capabilities && typeof model.capabilities === "object"
+      ? model.capabilities
+      : null;
+    const label = typeof model?.name === "string" && model.name ? model.name : id;
+    const context = Number(model?.max_context_length) || 0;
+    const entry = base[id]
+      ? { ...base[id], id }
       : {
-          name: id,
+          name: label,
           id,
           limit: { context: 131072, output: 32768 },
           tool_call: true,
         };
+    if (context) entry.limit = { ...entry.limit, context };
+    if (caps) {
+      if (typeof caps.function_calling === "boolean") entry.tool_call = caps.function_calling;
+      if (typeof caps.reasoning === "boolean") entry.reasoning = caps.reasoning;
+      if (caps.vision === true) {
+        entry.modalities = { input: ["text", "image"] };
+        entry.attachment = true;
+      } else if (caps.vision === false) {
+        delete entry.modalities;
+        delete entry.attachment;
+      }
+    }
+    out[id] = entry;
   }
   return out;
 }

@@ -43,6 +43,7 @@ import {
   requestIdentity,
   resolveApiKey,
   sanitizeHeaders,
+  servesChat,
   sessionIdFromHeaders,
   terminalEmulatorFromEnv,
   userPlanLabel,
@@ -194,6 +195,13 @@ async function handleModels(req, res, config) {
     });
     if (!upstream.ok) throw new Error(`upstream ${upstream.status}`);
     const data = await upstream.json();
+    // /v1/models is the whole API surface: embeddings, OCR, TTS, transcription
+    // and moderation answer no chat completion, so a client that picks one
+    // from the list just fails. Serve only the chat-capable ids; the entry
+    // shapes go out as upstream sent them.
+    if (Array.isArray(data?.data)) {
+      return sendJson(res, 200, { ...data, data: data.data.filter(servesChat) });
+    }
     return sendJson(res, 200, data);
   } catch {
     // Fall back to the static catalog so agents still get a list.

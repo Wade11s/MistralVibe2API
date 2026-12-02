@@ -152,6 +152,104 @@ test("openAIModelsFromUpstream merges upstream ids with the static catalog", () 
   assert.equal(merged[""], undefined);
 });
 
+test("openAIModelsFromUpstream keeps only chat-capable models", () => {
+  // The live /v1/models list mixes chat models with embeddings, OCR, TTS,
+  // transcription and moderation; only the chat ones belong in a list a
+  // router picks from. Measured 2026-12-02: 63 ids, 37 of them chat.
+  const merged = openAIModelsFromUpstream({
+    data: [
+      { id: "codestral-2508", capabilities: { completion_chat: true } },
+      { id: "mistral-embed", capabilities: { completion_chat: false, embedding: true } },
+      { id: "mistral-ocr-3-0", capabilities: { completion_chat: false, ocr: true } },
+      { id: "voxtral-mini-tts-2603", capabilities: { completion_chat: false, audio_speech: true } },
+      // no capabilities block: the id markers decide, both spellings of a reranker
+      { id: "mistral-moderation-2603" },
+      { id: "voxtral-mini-transcribe-3" },
+      { id: "mistral-code-fim-latest" },
+      { id: "mistral-rerank-2505" },
+      { id: "bge-reranker-v2-m3" },
+      { id: "brand-new" },
+    ],
+  });
+  assert.deepEqual(Object.keys(merged).sort(), ["brand-new", "codestral-2508"]);
+});
+
+test("openAIModelsFromUpstream reads limits and capabilities from the entry", () => {
+  const merged = openAIModelsFromUpstream({
+    data: [
+      {
+        id: "codestral-2508",
+        name: "Codestral 2508",
+        max_context_length: 256000,
+        capabilities: {
+          completion_chat: true,
+          function_calling: true,
+          reasoning: false,
+          vision: false,
+        },
+      },
+      {
+        id: "mistral-large-4-0",
+        max_context_length: 1048576,
+        capabilities: { completion_chat: true, reasoning: true, vision: true },
+      },
+    ],
+  });
+  assert.equal(merged["codestral-2508"].name, "Codestral 2508");
+  assert.equal(merged["codestral-2508"].limit.context, 256000);
+  assert.equal(merged["codestral-2508"].reasoning, false);
+  assert.equal(merged["codestral-2508"].attachment, undefined);
+  // a model the static catalog knows keeps its name, gains the live context
+  assert.equal(merged["mistral-large-4-0"].name, MODELS["mistral-large-4-0"].name);
+  assert.equal(merged["mistral-large-4-0"].limit.context, 1048576);
+  assert.equal(merged["mistral-large-4-0"].reasoning, true);
+  assert.deepEqual(merged["mistral-large-4-0"].modalities, { input: ["text", "image"] });
+});
+
+test("a capability the entry states overrides the static catalog, both ways", () => {
+  // The static table is hand-verified; the endpoint is the surface the
+  // requests actually go to, so where it states a capability it wins — even
+  // when that removes something the table claimed.
+  const merged = openAIModelsFromUpstream({
+    data: [
+      {
+        // static: context 1048576, reasoning, tools, vision
+        id: "mistral-large-4-0",
+        max_context_length: 524288,
+        capabilities: {
+          completion_chat: true,
+          function_calling: false,
+          reasoning: false,
+          vision: false,
+        },
+      },
+      {
+        // static context must survive an entry that states none
+        id: "mistral-vibe-cli-fast",
+        capabilities: { completion_chat: true, function_calling: true },
+      },
+    ],
+  });
+  const large = merged["mistral-large-4-0"];
+  assert.equal(large.name, MODELS["mistral-large-4-0"].name, "static label stays");
+  assert.equal(large.limit.context, 524288, "live context wins");
+  assert.equal(large.limit.output, MODELS["mistral-large-4-0"].limit.output);
+  assert.equal(large.tool_call, false, "live function_calling:false wins");
+  assert.equal(large.reasoning, false, "live reasoning:false wins");
+  assert.equal(large.modalities, undefined, "live vision:false drops the static modalities");
+  assert.equal(large.attachment, undefined, "live vision:false drops the static attachment");
+
+  const fast = merged["mistral-vibe-cli-fast"];
+  assert.equal(
+    fast.limit.context,
+    MODELS["mistral-vibe-cli-fast"].limit.context,
+    "no max_context_length upstream: the static context stays"
+  );
+  assert.equal(fast.tool_call, true);
+  assert.equal(MODELS["mistral-large-4-0"].limit.context, 1048576, "the static catalog is not mutated");
+  assert.deepEqual(MODELS["mistral-large-4-0"].modalities, { input: ["text", "image"] });
+});
+
 test("vibeCatalogFromUpstream reads the Vibe-surface catalog", async () => {
   const { vibeCatalogFromUpstream } = await import("../src/core.mjs");
   const merged = vibeCatalogFromUpstream({
@@ -608,19 +706,23 @@ test("extractUsage reads a non-streaming JSON body", async () => {
 
 test("budgetToWindows maps both pools from the live response shape", async () => {
   const { budgetToWindows } = await import("../src/core.mjs");
+  // The reset is a rolling monthly one: keep it in the future, or `span`
+  // (seconds until reset) is deliberately undefined and the assertion below
+  // would only hold until the fixture's date passed.
+  const resetAt = new Date(Date.now() + 12 * 24 * 3600 * 1000).toISOString();
   const windows = budgetToWindows({
     vibe_budget: {
       usage_percentage: 13.916714140666667,
       initial_budget: 300.0,
       currency: "USD",
-      reset_at: "2026-12-01T00:00:00Z",
+      reset_at: resetAt,
       payg_enabled: false,
     },
     api_budget: {
       usage_percentage: 0.9228938266666666,
       initial_budget: 30.0,
       currency: "USD",
-      reset_at: "2026-12-01T00:00:00Z",
+      reset_at: resetAt,
       payg_enabled: false,
     },
   });
@@ -630,7 +732,7 @@ test("budgetToWindows maps both pools from the live response shape", async () =>
   assert.equal(vibe.limit, 300);
   assert.equal(vibe.amount, 41.75);
   assert.equal(vibe.unit, "USD");
-  assert.equal(vibe.resetsAt, "2026-12-01T00:00:00Z");
+  assert.equal(vibe.resetsAt, resetAt);
   assert.ok(vibe.span > 0);
   assert.equal(api.name, "API");
   assert.equal(api.limit, 30);

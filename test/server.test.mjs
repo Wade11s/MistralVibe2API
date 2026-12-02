@@ -5,6 +5,14 @@ import http from "node:http";
 import { createProxyServer } from "../src/server.mjs";
 import { DEFAULT_USER_AGENT, loadConfig, VIBE_ATTRIBUTION } from "../src/core.mjs";
 
+/**
+ * The billing reset in the fixtures: relative, so the fixtures keep describing
+ * a live allowance instead of a date that has already passed. A past reset_at
+ * makes budgetToWindows leave `span` undefined on purpose.
+ */
+const RESET_AT = new Date(Date.now() + 12 * 24 * 3600 * 1000).toISOString();
+
+
 /** Mock Mistral upstream: records requests, answers OpenAI-style. */
 function startMockUpstream() {
   const received = [];
@@ -17,7 +25,16 @@ function startMockUpstream() {
 
       if (req.method === "GET" && req.url === "/v1/models") {
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ object: "list", data: [{ id: "mistral-medium-latest" }] }));
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: [
+              { id: "mistral-medium-latest", object: "model", max_context_length: 262144 },
+              // the API surface's non-chat half: filtered out of the reply
+              { id: "mistral-embed", object: "model", capabilities: { completion_chat: false } },
+            ],
+          })
+        );
         return;
       }
 
@@ -42,14 +59,14 @@ function startMockUpstream() {
               usage_percentage: 13.92,
               initial_budget: 300,
               currency: "USD",
-              reset_at: "2026-12-01T00:00:00Z",
+              reset_at: RESET_AT,
               payg_enabled: false,
             },
             api_budget: {
               usage_percentage: 0.92,
               initial_budget: 30,
               currency: "USD",
-              reset_at: "2026-12-01T00:00:00Z",
+              reset_at: RESET_AT,
               payg_enabled: false,
             },
           })
@@ -341,6 +358,12 @@ test("GET /v1/models proxies the upstream list", async () => {
     assert.equal(res.status, 200);
     const json = await res.json();
     assert.equal(json.data[0].id, "mistral-medium-latest");
+    assert.equal(json.data[0].max_context_length, 262144, "entries pass through untouched");
+    assert.deepEqual(
+      json.data.map((m) => m.id),
+      ["mistral-medium-latest"],
+      "non-chat models are dropped from the list"
+    );
     assert.equal(upstream.received[0].headers["user-agent"], DEFAULT_USER_AGENT);
   } finally {
     proxy.server.close();
