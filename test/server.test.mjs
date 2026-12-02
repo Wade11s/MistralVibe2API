@@ -5,6 +5,14 @@ import http from "node:http";
 import { createProxyServer } from "../src/server.mjs";
 import { DEFAULT_USER_AGENT, loadConfig, VIBE_ATTRIBUTION } from "../src/core.mjs";
 
+/**
+ * The billing reset in the fixtures: relative, so the fixtures keep describing
+ * a live allowance instead of a date that has already passed. A past reset_at
+ * makes budgetToWindows leave `span` undefined on purpose.
+ */
+const RESET_AT = new Date(Date.now() + 12 * 24 * 3600 * 1000).toISOString();
+
+
 /** Mock Mistral upstream: records requests, answers OpenAI-style. */
 function startMockUpstream() {
   const received = [];
@@ -51,14 +59,14 @@ function startMockUpstream() {
               usage_percentage: 13.92,
               initial_budget: 300,
               currency: "USD",
-              reset_at: "2026-12-01T00:00:00Z",
+              reset_at: RESET_AT,
               payg_enabled: false,
             },
             api_budget: {
               usage_percentage: 0.92,
               initial_budget: 30,
               currency: "USD",
-              reset_at: "2026-12-01T00:00:00Z",
+              reset_at: RESET_AT,
               payg_enabled: false,
             },
           })

@@ -23,6 +23,14 @@ const mockClient = {
   app: { log: async () => {} },
 };
 
+/**
+ * The billing reset in the fixtures: relative, so the fixtures keep describing
+ * a live allowance instead of a date that has already passed. A past reset_at
+ * makes budgetToWindows leave `span` undefined on purpose.
+ */
+const RESET_AT = new Date(Date.now() + 12 * 24 * 3600 * 1000).toISOString();
+
+
 /** What magpie saves from an authorize success: the api auth shape. */
 function saved(signedIn) {
   return { type: "api", key: signedIn.key, metadata: signedIn.metadata };
@@ -62,14 +70,14 @@ function startMockMistral() {
               usage_percentage: 13.92,
               initial_budget: 300,
               currency: "USD",
-              reset_at: "2026-12-01T00:00:00Z",
+              reset_at: RESET_AT,
               payg_enabled: false,
             },
             api_budget: {
               usage_percentage: 0.92,
               initial_budget: 30,
               currency: "USD",
-              reset_at: "2026-12-01T00:00:00Z",
+              reset_at: RESET_AT,
               payg_enabled: false,
             },
           })

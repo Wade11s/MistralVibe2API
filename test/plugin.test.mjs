@@ -11,6 +11,14 @@ const mockClient = {
   config: { get: async () => ({}) },
 };
 
+/**
+ * The billing reset in the fixtures: relative, so the fixtures keep describing
+ * a live allowance instead of a date that has already passed. A past reset_at
+ * makes budgetToWindows leave `span` undefined on purpose.
+ */
+const RESET_AT = new Date(Date.now() + 12 * 24 * 3600 * 1000).toISOString();
+
+
 test("plugin default export exposes id and server", () => {
   assert.equal(plugin.id, "mistral-vibe");
   assert.equal(typeof plugin.server, "function");
@@ -503,14 +511,14 @@ function startAccountMock({ planType = "CHAT", budget = true } = {}) {
               usage_percentage: 13.92,
               initial_budget: 300,
               currency: "USD",
-              reset_at: "2026-12-01T00:00:00Z",
+              reset_at: RESET_AT,
               payg_enabled: false,
             },
             api_budget: {
               usage_percentage: 0.92,
               initial_budget: 30,
               currency: "USD",
-              reset_at: "2026-12-01T00:00:00Z",
+              reset_at: RESET_AT,
               payg_enabled: false,
             },
           })
@@ -544,7 +552,8 @@ test("usage hook reads the billing API and reports both pools", async () => {
     assert.equal(vibe.used, 13.92);
     assert.equal(vibe.limit, 300);
     assert.equal(vibe.amount, 41.76);
-    assert.equal(vibe.resetsAt, "2026-12-01T00:00:00Z");
+    assert.equal(vibe.resetsAt, RESET_AT);
+    assert.ok(vibe.span > 0, "a future reset has a countdown");
     assert.equal(api.name, "API");
     assert.equal(api.limit, 30);
   } finally {

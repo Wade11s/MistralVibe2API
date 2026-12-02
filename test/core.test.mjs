@@ -162,10 +162,12 @@ test("openAIModelsFromUpstream keeps only chat-capable models", () => {
       { id: "mistral-embed", capabilities: { completion_chat: false, embedding: true } },
       { id: "mistral-ocr-3-0", capabilities: { completion_chat: false, ocr: true } },
       { id: "voxtral-mini-tts-2603", capabilities: { completion_chat: false, audio_speech: true } },
-      // no capabilities block: the id markers decide
+      // no capabilities block: the id markers decide, both spellings of a reranker
       { id: "mistral-moderation-2603" },
       { id: "voxtral-mini-transcribe-3" },
       { id: "mistral-code-fim-latest" },
+      { id: "mistral-rerank-2505" },
+      { id: "bge-reranker-v2-m3" },
       { id: "brand-new" },
     ],
   });
@@ -202,6 +204,50 @@ test("openAIModelsFromUpstream reads limits and capabilities from the entry", ()
   assert.equal(merged["mistral-large-4-0"].limit.context, 1048576);
   assert.equal(merged["mistral-large-4-0"].reasoning, true);
   assert.deepEqual(merged["mistral-large-4-0"].modalities, { input: ["text", "image"] });
+});
+
+test("a capability the entry states overrides the static catalog, both ways", () => {
+  // The static table is hand-verified; the endpoint is the surface the
+  // requests actually go to, so where it states a capability it wins — even
+  // when that removes something the table claimed.
+  const merged = openAIModelsFromUpstream({
+    data: [
+      {
+        // static: context 1048576, reasoning, tools, vision
+        id: "mistral-large-4-0",
+        max_context_length: 524288,
+        capabilities: {
+          completion_chat: true,
+          function_calling: false,
+          reasoning: false,
+          vision: false,
+        },
+      },
+      {
+        // static context must survive an entry that states none
+        id: "mistral-vibe-cli-fast",
+        capabilities: { completion_chat: true, function_calling: true },
+      },
+    ],
+  });
+  const large = merged["mistral-large-4-0"];
+  assert.equal(large.name, MODELS["mistral-large-4-0"].name, "static label stays");
+  assert.equal(large.limit.context, 524288, "live context wins");
+  assert.equal(large.limit.output, MODELS["mistral-large-4-0"].limit.output);
+  assert.equal(large.tool_call, false, "live function_calling:false wins");
+  assert.equal(large.reasoning, false, "live reasoning:false wins");
+  assert.equal(large.modalities, undefined, "live vision:false drops the static modalities");
+  assert.equal(large.attachment, undefined, "live vision:false drops the static attachment");
+
+  const fast = merged["mistral-vibe-cli-fast"];
+  assert.equal(
+    fast.limit.context,
+    MODELS["mistral-vibe-cli-fast"].limit.context,
+    "no max_context_length upstream: the static context stays"
+  );
+  assert.equal(fast.tool_call, true);
+  assert.equal(MODELS["mistral-large-4-0"].limit.context, 1048576, "the static catalog is not mutated");
+  assert.deepEqual(MODELS["mistral-large-4-0"].modalities, { input: ["text", "image"] });
 });
 
 test("vibeCatalogFromUpstream reads the Vibe-surface catalog", async () => {

@@ -671,7 +671,7 @@ export const MODELS = {
  * block, which the live endpoint always sends.
  */
 const NON_CHAT_ID =
-  /(?:^|[-_])(?:embed|embeddings?|moderation|ocr|tts|transcribe|transcription|realtime|audio|speech|rerank|fim)(?:$|[-_])/i;
+  /(?:^|[-_])(?:embed|embeddings?|moderation|ocr|tts|transcribe|transcription|realtime|audio|speech|rerank(?:er)?|fim)(?:$|[-_])/i;
 
 /**
  * Whether an upstream `/v1/models` entry answers chat completions.
@@ -699,6 +699,11 @@ export function servesChat(model) {
  * vision) — the static entries only fill in what upstream leaves out, so a
  * model added on Mistral's side arrives with its real limits instead of a
  * 131072 guess.
+ *
+ * A capability upstream states explicitly wins in **both** directions, also
+ * for models the static catalog knows: `/v1/models` is the same surface the
+ * requests go to, so a stale hand-written table must not claim tools,
+ * reasoning or vision that the endpoint has since dropped.
  */
 export function openAIModelsFromUpstream(data, baseModels) {
   const base = baseModels ?? MODELS;
@@ -727,6 +732,9 @@ export function openAIModelsFromUpstream(data, baseModels) {
       if (caps.vision === true) {
         entry.modalities = { input: ["text", "image"] };
         entry.attachment = true;
+      } else if (caps.vision === false) {
+        delete entry.modalities;
+        delete entry.attachment;
       }
     }
     out[id] = entry;
