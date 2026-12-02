@@ -17,7 +17,16 @@ function startMockUpstream() {
 
       if (req.method === "GET" && req.url === "/v1/models") {
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ object: "list", data: [{ id: "mistral-medium-latest" }] }));
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: [
+              { id: "mistral-medium-latest", object: "model", max_context_length: 262144 },
+              // the API surface's non-chat half: filtered out of the reply
+              { id: "mistral-embed", object: "model", capabilities: { completion_chat: false } },
+            ],
+          })
+        );
         return;
       }
 
@@ -341,6 +350,12 @@ test("GET /v1/models proxies the upstream list", async () => {
     assert.equal(res.status, 200);
     const json = await res.json();
     assert.equal(json.data[0].id, "mistral-medium-latest");
+    assert.equal(json.data[0].max_context_length, 262144, "entries pass through untouched");
+    assert.deepEqual(
+      json.data.map((m) => m.id),
+      ["mistral-medium-latest"],
+      "non-chat models are dropped from the list"
+    );
     assert.equal(upstream.received[0].headers["user-agent"], DEFAULT_USER_AGENT);
   } finally {
     proxy.server.close();

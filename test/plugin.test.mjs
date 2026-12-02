@@ -785,7 +785,17 @@ test("provider.models falls back to /v1/models when the catalog 404s", async () 
     req.on("end", () => {
       if (req.url === "/v1/models") {
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ data: [{ id: "mistral-medium-latest" }, { id: "brand-new" }] }));
+        res.end(
+          JSON.stringify({
+            data: [
+              { id: "mistral-medium-latest" },
+              { id: "brand-new", max_context_length: 65536 },
+              // the API surface's non-chat half: it must not reach the list
+              { id: "mistral-embed", capabilities: { completion_chat: false } },
+              { id: "voxtral-mini-tts-2603", capabilities: { completion_chat: false } },
+            ],
+          })
+        );
         return;
       }
       res.writeHead(404);
@@ -804,6 +814,9 @@ test("provider.models falls back to /v1/models when the catalog 404s", async () 
     );
     assert.ok(models["mistral-medium-latest"]);
     assert.equal(models["brand-new"].name, "brand-new");
+    assert.equal(models["brand-new"].limit.context, 65536);
+    assert.equal(models["mistral-embed"], undefined);
+    assert.equal(models["voxtral-mini-tts-2603"], undefined);
   } finally {
     upstream.close();
   }

@@ -337,6 +337,9 @@ const MistralVibePlugin = async (input, options = {}) => {
         } catch {
           // fall through to /v1/models
         }
+        // /v1/models is the wider API surface (63 ids with a Vibe key, 37 of
+        // them chat-capable). openAIModelsFromUpstream keeps the chat ones and
+        // reads their real limits and capabilities from the entry.
         try {
           const response = await fetch(`${opts.upstreamBase}/models`, { headers });
           if (!response.ok) return provider.models;
