@@ -809,6 +809,64 @@ test("provider.models combines the Vibe catalog with other upstream chat models"
   }
 });
 
+test("provider.models keeps the Vibe catalog when /v1/models fails", async () => {
+  let modelRequests = 0;
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      if (req.url === "/v1/model-catalog?surface=vibe-code") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            models: [
+              {
+                id: "mistral-medium-latest",
+                label: "Mistral Medium 3.5",
+                aliases: ["mistral-vibe-cli-latest"],
+                max_context_length: 262144,
+              },
+            ],
+          })
+        );
+        return;
+      }
+      if (req.url === "/v1/models") {
+        modelRequests += 1;
+        if (modelRequests === 1) {
+          res.writeHead(503);
+          res.end();
+        } else {
+          req.socket.destroy();
+        }
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+
+  try {
+    const hooks = await plugin.server({ client: mockClient }, {
+      upstreamBase: `http://127.0.0.1:${upstream.address().port}/v1`,
+    });
+    const provider = { models: { static: { name: "Static" } } };
+    const options = { auth: { type: "api", key: "k" } };
+
+    const onErrorResponse = await hooks.provider.models(provider, options);
+    assert.equal(onErrorResponse["mistral-medium-latest"].name, "Mistral Medium 3.5");
+    assert.deepEqual(onErrorResponse["mistral-medium-latest"].aliases, ["mistral-vibe-cli-latest"]);
+    assert.equal(onErrorResponse["mistral-medium-latest"].limit.context, 262144);
+    assert.equal(onErrorResponse.static, undefined);
+
+    const onNetworkError = await hooks.provider.models(provider, options);
+    assert.deepEqual(onNetworkError, onErrorResponse);
+    assert.equal(modelRequests, 2);
+  } finally {
+    upstream.close();
+  }
+});
+
 test("provider.models falls back to /v1/models when the catalog 404s", async () => {
   const upstream = http.createServer((req, res) => {
     req.resume();

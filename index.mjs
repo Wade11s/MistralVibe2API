@@ -322,38 +322,47 @@ const MistralVibePlugin = async (input, options = {}) => {
           userAgent: opts.userAgent,
           extraHeaders: opts.extraHeaders,
         });
-        // The Vibe-surface catalog is what the CLI itself reads, so it names
-        // the models (and aliases) the Vibe allowance is served on. Keep it
-        // as the base metadata for overlapping ids, but do not return it yet:
-        // /v1/models is wider and contains other usable chat models.
-        let catalogModels;
-        try {
-          const catalog = await fetch(
-            `${opts.upstreamBase}/model-catalog?surface=vibe-code`,
-            { headers }
-          );
-          if (catalog.ok) {
-            const data = await catalog.json();
-            const merged = vibeCatalogFromUpstream(data, provider.models);
-            if (Object.keys(merged).length) catalogModels = merged;
+        // The two catalogs are independent, so fetch them in parallel. The
+        // Vibe-surface catalog names the models (and aliases) the Vibe
+        // allowance is served on; /v1/models is wider and contains other
+        // usable chat models.
+        const catalogRequest = (async () => {
+          try {
+            const response = await fetch(
+              `${opts.upstreamBase}/model-catalog?surface=vibe-code`,
+              { headers }
+            );
+            return response.ok ? await response.json() : undefined;
+          } catch {
+            return undefined;
           }
-        } catch {
-          // fall through to /v1/models
+        })();
+        const modelsRequest = (async () => {
+          try {
+            const response = await fetch(`${opts.upstreamBase}/models`, { headers });
+            return response.ok ? await response.json() : undefined;
+          } catch {
+            return undefined;
+          }
+        })();
+        const [catalogData, modelsData] = await Promise.all([catalogRequest, modelsRequest]);
+
+        let catalogModels;
+        if (catalogData) {
+          const merged = vibeCatalogFromUpstream(catalogData, provider.models);
+          if (Object.keys(merged).length) catalogModels = merged;
         }
-        // /v1/models is the wider API surface (63 ids with a Vibe key, 37 of
-        // them chat-capable). openAIModelsFromUpstream keeps the chat ones and
-        // reads their real limits and capabilities from the entry. Merge the
-        // Vibe-only entries back in so its aliases and labels stay intact.
-        try {
-          const response = await fetch(`${opts.upstreamBase}/models`, { headers });
-          if (!response.ok) return catalogModels ?? provider.models;
-          const data = await response.json();
-          const merged = openAIModelsFromUpstream(data, catalogModels ?? provider.models);
-          if (catalogModels) return { ...catalogModels, ...merged };
-          return Object.keys(merged).length ? merged : provider.models;
-        } catch {
-          return catalogModels ?? provider.models;
-        }
+        if (!modelsData) return catalogModels ?? provider.models;
+
+        // Keep static metadata for known ids the Vibe catalog does not list,
+        // then let explicit /v1/models limits and capabilities override it.
+        // Vibe-only entries remain in the result with their labels and aliases.
+        const base = catalogModels
+          ? { ...provider.models, ...catalogModels }
+          : provider.models;
+        const merged = openAIModelsFromUpstream(modelsData, base);
+        if (catalogModels) return { ...catalogModels, ...merged };
+        return Object.keys(merged).length ? merged : provider.models;
       },
     },
   };
