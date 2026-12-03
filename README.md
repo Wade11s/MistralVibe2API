@@ -350,7 +350,7 @@ magpie group list                     # 查看含 mistral-vibe 模型的分组�
 
 想"榨干偏好池再切换"用 `drain` 路由（约 98% 才换）。
 
-模型列表：插件启动时带一份静态目录，严格对齐 Vibe 表面（`mistral-vibe-cli-latest` 等 CLI 线报名 + 目录里的 6 个模型），登录后先向上游 `/v1/model-catalog?surface=vibe-code`（CLI 同款目录）合并账号实际可用的模型，失败再退 `/v1/models`，再失败用静态目录。
+模型列表：插件启动时带一份静态目录，包含 `mistral-vibe-cli-latest` 等 CLI 线报名和 Vibe 目录模型；登录后读取 `/v1/model-catalog?surface=vibe-code`（CLI 同款目录）与更完整的 `/v1/models`，合并账号实际可用的 chat 模型。Vibe 目录中的名称和别名保留；`/v1/models` 用于补充其他 chat 模型，并更新上游明确提供的上下文与能力信息。两个端点都失败时才回退静态目录。
 
 `/v1/models` 这一层只保留**能接 chat completion 的模型**（`capabilities.completion_chat`，实测 63 个里 37 个；缺 capabilities 时按 id 里的 `embed`/`ocr`/`tts`/`transcribe`/`moderation`/`rerank`/`fim` 等标记判断），并且从条目里读真实的 `max_context_length`、`name`、`function_calling`/`reasoning`/`vision`：上游写明的能力**双向生效**（`false` 会推翻静态目录的说法），静态目录只补上游没说的部分（目录里已有的模型保留手写的中文名与输出上限）。embedding、OCR、TTS、转写这些 id 一旦被路由选中只会让请求失败，不该出现在给 agent 挑的列表里。
 

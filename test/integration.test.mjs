@@ -203,13 +203,21 @@ test("a Vibe key signs in, chats through the loader, and reads its pool", async 
     assert.equal(cfg.provider["mistral-vibe"].name, "Mistral Vibe");
     assert.ok(cfg.provider["mistral-vibe"].models["mistral-vibe-cli-latest"]);
 
-    // model list comes from the Vibe-surface catalog
+    // model list combines the Vibe-surface catalog with the wider chat catalog
     const models = await hooks.provider.models(
-      { models: {} },
+      { models: cfg.provider["mistral-vibe"].models },
       { auth: { type: "api", key: "vibekey" } }
     );
     assert.equal(models["mistral-medium-latest"].name, "Mistral Medium 3.5");
     assert.equal(models["mistral-medium-latest"].limit.context, 262144);
+    assert.equal(models["deepseek-v4-1-flash-1017"].name, "DeepSeek V4.1 Flash (Mistral Hosted)");
+    assert.equal(models["deepseek-v4-1-flash-1017"].limit.context, 1048576);
+    assert.equal(models["deepseek-v4-1-flash-1017"].reasoning, true);
+    assert.deepEqual(models["deepseek-v4-1-flash-1017"].modalities, { input: ["text", "image"] });
+    assert.equal(models["mistral-vibe-cli-latest"].limit.context, 262144);
+    assert.deepEqual(models["mistral-vibe-cli-latest"].modalities, { input: ["text", "image"] });
+    assert.ok(mock.received.some((r) => r.url === "/v1/model-catalog?surface=vibe-code"));
+    assert.ok(mock.received.some((r) => r.url === "/v1/models"));
 
     // a chat completion through the loader's fetch
     const loaded = await hooks.auth.loader(async () => saved(signedIn));
