@@ -322,8 +322,11 @@ const MistralVibePlugin = async (input, options = {}) => {
           userAgent: opts.userAgent,
           extraHeaders: opts.extraHeaders,
         });
-        // The Vibe-surface catalog first: it is what the CLI itself reads, so
-        // it names the models (and aliases) the Vibe allowance is served on.
+        // The Vibe-surface catalog is what the CLI itself reads, so it names
+        // the models (and aliases) the Vibe allowance is served on. Keep it
+        // as the base metadata for overlapping ids, but do not return it yet:
+        // /v1/models is wider and contains other usable chat models.
+        let catalogModels;
         try {
           const catalog = await fetch(
             `${opts.upstreamBase}/model-catalog?surface=vibe-code`,
@@ -332,22 +335,24 @@ const MistralVibePlugin = async (input, options = {}) => {
           if (catalog.ok) {
             const data = await catalog.json();
             const merged = vibeCatalogFromUpstream(data, provider.models);
-            if (Object.keys(merged).length) return merged;
+            if (Object.keys(merged).length) catalogModels = merged;
           }
         } catch {
           // fall through to /v1/models
         }
         // /v1/models is the wider API surface (63 ids with a Vibe key, 37 of
         // them chat-capable). openAIModelsFromUpstream keeps the chat ones and
-        // reads their real limits and capabilities from the entry.
+        // reads their real limits and capabilities from the entry. Merge the
+        // Vibe-only entries back in so its aliases and labels stay intact.
         try {
           const response = await fetch(`${opts.upstreamBase}/models`, { headers });
-          if (!response.ok) return provider.models;
+          if (!response.ok) return catalogModels ?? provider.models;
           const data = await response.json();
-          const merged = openAIModelsFromUpstream(data, provider.models);
+          const merged = openAIModelsFromUpstream(data, catalogModels ?? provider.models);
+          if (catalogModels) return { ...catalogModels, ...merged };
           return Object.keys(merged).length ? merged : provider.models;
         } catch {
-          return provider.models;
+          return catalogModels ?? provider.models;
         }
       },
     },

@@ -747,7 +747,7 @@ test("provider.models merges the upstream list, falling back on failure", async 
   }
 });
 
-test("provider.models prefers the Vibe-surface catalog", async () => {
+test("provider.models combines the Vibe catalog with other upstream chat models", async () => {
   const upstream = http.createServer((req, res) => {
     req.resume();
     req.on("end", () => {
@@ -762,6 +762,22 @@ test("provider.models prefers the Vibe-surface catalog", async () => {
                 aliases: ["mistral-vibe-cli-latest"],
                 max_context_length: 262144,
               },
+            ],
+          })
+        );
+        return;
+      }
+      if (req.url === "/v1/models") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                id: "mistral-medium-latest",
+                capabilities: { completion_chat: true, function_calling: false },
+              },
+              { id: "codestral-2508", max_context_length: 262144 },
+              { id: "mistral-embed", capabilities: { completion_chat: false } },
             ],
           })
         );
@@ -783,6 +799,11 @@ test("provider.models prefers the Vibe-surface catalog", async () => {
     );
     assert.equal(models["mistral-medium-latest"].name, "Mistral Medium 3.5");
     assert.equal(models["mistral-medium-latest"].limit.context, 262144);
+    assert.deepEqual(models["mistral-medium-latest"].aliases, ["mistral-vibe-cli-latest"]);
+    assert.equal(models["mistral-medium-latest"].tool_call, false);
+    assert.equal(models["codestral-2508"].name, "codestral-2508");
+    assert.equal(models["codestral-2508"].limit.context, 262144);
+    assert.equal(models["mistral-embed"], undefined);
   } finally {
     upstream.close();
   }
