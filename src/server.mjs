@@ -9,8 +9,10 @@
  *   HOST                 listen host                (default 127.0.0.1)
  *   MISTRAL_API_KEY      the key to forward with   (or VIBE_API_KEY): a Vibe
  *                        key (chat.mistral.ai → Code › Extensions › Vibe CLI)
- *                        bills the Vibe allowance, an API key from the Console
- *                        bills the API allowance; see README
+ *                        or an API key from the Console. Either bills the Vibe
+ *                        allowance through this proxy, whose every completion
+ *                        carries the CLI's attribution; without it a request
+ *                        bills the API allowance. See README.
  *   ALLOW_CLIENT_KEY     1 = honor the client's own bearer token
  *   MISTRAL_UPSTREAM_BASE  override the upstream      (default https://api.mistral.ai/v1)
  *   VIBE_USER_AGENT      override the impersonated User-Agent

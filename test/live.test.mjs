@@ -13,7 +13,8 @@
  *   npm run test:live
  *
  * The suite reads the kind of key off whoami and adapts, so this one file
- * serves a Vibe key (the Vibe allowance) and an API key (the API allowance).
+ * serves a Vibe key and an API key alike: the attribution on the request,
+ * not the kind of key, decides which allowance a completion bills.
  *
  * They cover the things mocks cannot: the Vibe-surface model names, the
  * billing endpoints, automatic prompt caching, and the plugin's usage hook
@@ -26,7 +27,9 @@
  * 2026-12-18 a Pro Vibe key still got 200 from its wire name. So the chat
  * model is picked at run time from what the key can actually use, and
  * assertions that need a capability the chosen model lacks (a published
- * price, cache reporting) skip with a reason instead of failing.
+ * price, cache reporting) skip with a reason instead of failing. The two
+ * pool tests wait for the charge to land before judging it: stillness
+ * alone cannot tell a charge that has not landed yet from one that has.
  */
 
 import assert from "node:assert/strict";
@@ -386,19 +389,46 @@ const samePools = (a, b) =>
  * Reads both pools until two reads 3s apart agree, and returns that read.
  * Billing lags a response by a few seconds, so a reading taken sooner can
  * still be moving under requests that are already over — and the tests
- * before the pool ones send plenty. (Measured 2026-12-18: settled within
- * about 8s.)
+ * before the pool ones send plenty. (Measured 2026-12-18: a charge landed
+ * within about 8s.) A read that fails is not a sign of stillness: it is
+ * retried, and the last good reading is what the next one is compared with.
  */
 async function settledPools() {
   let last = await readPools();
+  if (!last) return null;
   let calm = 0;
   for (let i = 0; i < 30 && calm < 2; i += 1) {
     await new Promise((resolve) => setTimeout(resolve, 3000));
-    const now = (await readPools()) ?? last;
-    calm = samePools(now, last) ? calm + 1 : 0;
-    last = now;
+    const now = await readPools();
+    if (now) {
+      calm = samePools(now, last) ? calm + 1 : 0;
+      last = now;
+    }
   }
   return last;
+}
+
+/**
+ * Sends `body` and returns the pool readings once the charge has landed
+ * and both pools are still again.
+ *
+ * Stillness alone cannot tell a charge that has not landed from one that
+ * has: right after the probe both pools still read the baseline. So the
+ * reading must also have moved, on the pool the request is expected to
+ * bill. Returns null when the budget stays unreadable.
+ */
+async function chargedPools(before, pool, send) {
+  let last = before;
+  let calm = 0;
+  for (let i = 0; i < 40 && calm < 2; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    const now = await readPools();
+    if (!now) continue;
+    calm = samePools(now, last) ? calm + 1 : 0;
+    last = now;
+    if (calm >= 2 && !(last[pool] > before[pool])) calm = 0;
+  }
+  return last[pool] > before[pool] ? last : null;
 }
 
 /** A cold prompt: a per-run nonce keeps its cost off any earlier reading. */
@@ -447,11 +477,8 @@ test("a completion through the plugin is billed to the Vibe allowance, whatever 
   const text = await response.text();
   assert.equal(response.status, 200, `${model} answered 200 (${text.slice(0, 300)})`);
 
-  const after = await settledPools();
-  assert.ok(
-    after.vibe_budget > before.vibe_budget,
-    `vibe_budget moved for a ${info.keyType} key (${before.vibe_budget} -> ${after.vibe_budget})`
-  );
+  const after = await chargedPools(before, "vibe_budget");
+  assert.ok(after, `vibe_budget moved for a ${info.keyType} key (still ${before.vibe_budget})`);
   assert.equal(
     after.api_budget,
     before.api_budget,
@@ -471,11 +498,8 @@ test("a completion without the attribution is billed to the API allowance, whate
   const reply = await chat(probeBody(model));
   assert.equal(reply.status, 200, `${model} answered 200 (${JSON.stringify(reply.json).slice(0, 300)})`);
 
-  const after = await settledPools();
-  assert.ok(
-    after.api_budget > before.api_budget,
-    `api_budget moved (${before.api_budget} -> ${after.api_budget})`
-  );
+  const after = await chargedPools(before, "api_budget");
+  assert.ok(after, `api_budget moved (still ${before.api_budget})`);
   assert.equal(
     after.vibe_budget,
     before.vibe_budget,

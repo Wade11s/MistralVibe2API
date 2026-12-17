@@ -262,7 +262,12 @@ test("vibeCatalogFromUpstream reads the Vibe-surface catalog", async () => {
         parameters: { reasoning: ["none", "high"] },
         capabilities: { completion_chat: true, function_calling: true, vision: true },
       },
-      { id: "brand-new", label: "Brand New", max_context_length: 999999 },
+      {
+        id: "brand-new",
+        label: "Brand New",
+        max_context_length: 999999,
+        capabilities: { completion_chat: true, function_calling: true },
+      },
     ],
   });
   assert.equal(merged["mistral-medium-latest"].name, "Mistral Medium 3.5");
@@ -282,24 +287,35 @@ test("vibeCatalogFromUpstream keeps only what the plan may run", async () => {
   // calling out of what it runs; so does the proxy, because a router picking
   // one of them could only fail the request.
   const { vibeCatalogFromUpstream } = await import("../src/core.mjs");
+  const runnable = (id, label, extra = {}) => ({
+    id,
+    label,
+    max_context_length: 1048576,
+    capabilities: { completion_chat: true, function_calling: true, vision: true },
+    ...extra,
+  });
   const merged = vibeCatalogFromUpstream({
     models: [
-      { id: "mistral-large-4-0", label: "Mistral Large 4", max_context_length: 1048576 },
-      { id: "zai-glm-5-3-flash-vibe-free", label: "GLM 5.3 Flash (Vibe Free)", max_context_length: 262144 },
+      runnable("mistral-large-4-0", "Mistral Large 4"),
+      runnable("zai-glm-5-3-flash-vibe-free", "GLM 5.3 Flash (Vibe Free)", {
+        max_context_length: 262144,
+      }),
       // locked behind a higher plan
-      {
-        id: "zai-glm-5-4",
-        label: "GLM 5.4",
-        max_context_length: 1048576,
-        requires: { kind: "higher_plan" },
-      },
+      runnable("zai-glm-5-4", "GLM 5.4", { requires: { kind: "higher_plan" } }),
       // a requirement this client does not know
-      { id: "mystery", label: "Mystery", requires: { kind: "something_new" } },
+      runnable("mystery", "Mystery", { requires: { kind: "something_new" } }),
       // served by another provider through the same catalog
-      { id: "claude-opus-5-5", label: "Claude Opus 5.5", provider: "anthropic" },
+      runnable("claude-opus-5-5", "Claude Opus 5.5", { provider: "anthropic" }),
       // no tool calls: an agent loop cannot use it
-      { id: "no-tools", label: "No Tools", capabilities: { function_calling: false } },
-      { id: "not-chat", label: "Not Chat", capabilities: { completion_chat: false } },
+      runnable("no-tools", "No Tools", {
+        capabilities: { completion_chat: true, function_calling: false },
+      }),
+      // no capabilities block at all: the CLI's defaults are all false, so
+      // the entry is not runnable ("server-side every field is present")
+      { id: "bare", label: "Bare", max_context_length: 1048576 },
+      // a block that omits function_calling says no more than a bare entry
+      { id: "half", label: "Half", capabilities: { vision: true } },
+      runnable("not-chat", "Not Chat", { capabilities: { completion_chat: false } }),
     ],
   });
   assert.deepEqual(Object.keys(merged).sort(), [
@@ -334,10 +350,20 @@ test("vibeCatalogFromUpstream lets the entry's capabilities win, both ways", asy
         parameters: { reasoning: ["none"] },
       },
       {
-        // an empty effort list states nothing: the static value stays
+        // an empty effort list is a statement, not a gap: the CLI maps it to
+        // the single level "off" (ModelConfig._empty_set_offers_off)
         id: "zai-glm-5-3",
         label: "GLM 5.3",
+        capabilities: { completion_chat: true, function_calling: true, vision: false },
         parameters: { reasoning: [] },
+      },
+      {
+        // vision not stated: the CLI's default is no image input, and the
+        // static entry for GLM 5.3 Flash claims image input
+        id: "zai-glm-5-3-flash",
+        label: "GLM 5.3 Flash",
+        capabilities: { completion_chat: true, function_calling: true },
+        parameters: { reasoning: ["low"] },
       },
     ],
   });
@@ -351,7 +377,19 @@ test("vibeCatalogFromUpstream lets the entry's capabilities win, both ways", asy
   assert.equal(deepseek.modalities, undefined, "vision:false drops the static modalities");
   assert.equal(deepseek.attachment, undefined);
   assert.equal(deepseek.reasoning, false, "only the off level listed: no reasoning");
-  assert.equal(merged["zai-glm-5-3"].reasoning, true, "no efforts listed: the static value stays");
+  assert.equal(merged["zai-glm-5-3"].reasoning, false, "an empty list offers no thinking control");
+  const flash = merged["zai-glm-5-3-flash"];
+  assert.equal(
+    flash.modalities,
+    undefined,
+    "vision not stated: the static image input is dropped"
+  );
+  assert.equal(flash.reasoning, true, "a stated effort list still applies");
+  assert.deepEqual(
+    MODELS["zai-glm-5-3-flash"].modalities,
+    { input: ["text", "image"] },
+    "the static catalog is not mutated"
+  );
   assert.deepEqual(
     MODELS["deepseek-v4-1-flash-1017"].modalities,
     { input: ["text", "image"] },
@@ -450,6 +488,49 @@ test("the fingerprint follows the newest Vibe CLI", () => {
   assert.equal(VIBE_CLI_VERSION, "3.2.4");
   assert.equal(ua, "mistral-client-python/Mistral-Vibe/3.2.4");
   assert.match(VIBE_SDK_USER_AGENT, / 3\.5\.0 /);
+});
+
+test("the whoami pre-flight asks again only while the console gives no answer", async () => {
+  // A proxy's first connection is often the slow one, so a read that got no
+  // answer at all is retried. An answer ends the asking, whatever it says
+  // about the key: a refused key (401) is an answer, and a typed key is the
+  // result. The loop that uses this once ended on the first failure and kept
+  // asking after a success — the opposite of both.
+  const { askWhoamiAgain, PREFLIGHT_ATTEMPTS } = await import("../src/core.mjs");
+  const noAnswer = { keyType: "unknown" };
+  const refused = { keyType: "unknown", status: 401 };
+  const typed = { keyType: "vibe", planType: "CHAT" };
+
+  // no answer: ask again until the attempts are used up
+  for (let reads = 1; reads < PREFLIGHT_ATTEMPTS; reads += 1) {
+    assert.equal(askWhoamiAgain(noAnswer, reads), true, `no answer after ${reads}: ask again`);
+  }
+  assert.equal(askWhoamiAgain(noAnswer, PREFLIGHT_ATTEMPTS), false, "no answer, attempts used: stop");
+
+  // an answer: stop at once, on any read
+  assert.equal(askWhoamiAgain(refused, 1), false, "a refused key is an answer");
+  assert.equal(askWhoamiAgain(typed, 1), false, "a typed key is an answer");
+
+  // nothing read yet: the first read is always made, and the count is of reads
+  assert.equal(askWhoamiAgain(null, 0), true, "no read yet: read");
+  assert.equal(askWhoamiAgain(undefined, 0), true, "no read yet: read");
+  assert.equal(askWhoamiAgain(null, PREFLIGHT_ATTEMPTS), false, "the attempts are used up");
+
+  // the loop the runner runs, counted: a console that never answers is
+  // read exactly PREFLIGHT_ATTEMPTS times, one that answers on the second
+  // read twice, one that answers at once once
+  const reads = (outcomes) => {
+    let info;
+    let made = 0;
+    while (askWhoamiAgain(info, made)) {
+      info = outcomes[made];
+      made += 1;
+    }
+    return made;
+  };
+  assert.equal(reads([noAnswer, noAnswer, noAnswer, noAnswer]), PREFLIGHT_ATTEMPTS);
+  assert.equal(reads([noAnswer, typed, typed]), 2);
+  assert.equal(reads([typed, typed]), 1);
 });
 
 test("sanitizeHeaders advertises what the CLI's httpx2 client does, and carries x-affinity", () => {

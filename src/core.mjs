@@ -841,6 +841,13 @@ export function openAIModelsFromUpstream(data, baseModels) {
  * function calling (its agent loop needs tool calls), and `runnable_models()`
  * leaves the locked ones out of what it picks on its own. Picking any of them
  * here could only fail the request, so they are left out for the same reasons.
+ *
+ * A capability the entry does not state counts as absent, as it does for the
+ * CLI: its `ModelCatalogCapabilities` defaults every flag to false and the
+ * drop reads `if not entry.capabilities.function_calling`. So an entry with
+ * no `capabilities` block, or with one that omits `function_calling`, is not
+ * runnable ("Server-side every field is present" — the live endpoint always
+ * sends the block).
  */
 export function runnableCatalogEntry(entry) {
   if (!entry || typeof entry !== "object") return false;
@@ -849,8 +856,7 @@ export function runnableCatalogEntry(entry) {
   if (entry.provider != null && entry.provider !== "mistral") return false;
   const caps = entry.capabilities;
   if (caps?.completion_chat === false) return false;
-  if (caps?.function_calling === false) return false;
-  return true;
+  return caps?.function_calling === true;
 }
 
 /** The wire name of the "off" thinking level in a catalog entry. */
@@ -865,10 +871,13 @@ const WIRE_REASONING_OFF = "none";
  *
  * What the entry states wins over the static catalog in both directions, as
  * it does for /v1/models: the catalog is the surface the requests go to.
- * `capabilities` says vision; `parameters.reasoning` lists the reasoning
- * efforts the model takes, and a model that lists none but "none" does not
- * reason. (Function calling is a filter here, not a flag: see
- * runnableCatalogEntry.)
+ * `capabilities.vision` says whether the model takes images, and an entry
+ * that does not state it takes none (the CLI's default). `parameters.reasoning`
+ * lists the reasoning efforts the model takes; a model that lists only
+ * "none" does not reason, and one that lists nothing at all offers no thinking
+ * control either (the CLI maps an empty list to the single level "off"). A
+ * missing or null list states nothing, and the static value stays.
+ * (Function calling is a filter here, not a flag: see runnableCatalogEntry.)
  */
 export function vibeCatalogFromUpstream(data, baseModels) {
   const base = baseModels ?? MODELS;
@@ -892,12 +901,13 @@ export function vibeCatalogFromUpstream(data, baseModels) {
     if (caps?.vision === true) {
       model.modalities = { input: ["text", "image"] };
       model.attachment = true;
-    } else if (caps?.vision === false) {
+    } else {
+      // stated false, or not stated: the CLI's default is no image input
       delete model.modalities;
       delete model.attachment;
     }
     const efforts = entry?.parameters?.reasoning;
-    if (Array.isArray(efforts) && efforts.length) {
+    if (Array.isArray(efforts)) {
       model.reasoning = efforts.some((level) => level !== WIRE_REASONING_OFF);
     }
     if (Array.isArray(entry?.aliases)) {
@@ -953,6 +963,30 @@ export function mapModel(model, modelMap) {
 /* ------------------------------------------------------------------ */
 
 export const DEFAULT_CONSOLE_BASE = "https://console.mistral.ai";
+
+/**
+ * Whoami reads to give a key before counting the console as unreachable:
+ * a proxy's first connection is often the slow one.
+ */
+export const PREFLIGHT_ATTEMPTS = 3;
+
+/**
+ * Whether another whoami read is worth making before a live run.
+ *
+ * An answer ends the asking, whatever it says about the key; only a console
+ * that gave none is asked again, up to `attempts` reads in all. Decided on
+ * the read's outcome alone, so it can be checked without a network.
+ *
+ * @param info   what identifyKey returned for the last read; nothing yet
+ *               before the first one
+ * @param reads  how many reads have been made so far (0 before the first)
+ */
+export function askWhoamiAgain(info, reads, attempts = PREFLIGHT_ATTEMPTS) {
+  if (reads >= attempts) return false;
+  // nothing read yet: the first read is always worth making
+  if (info == null) return true;
+  return info.keyType === "unknown" && info.status === undefined;
+}
 
 /** The key kinds this plugin tells apart; anything else reads as "unknown". */
 export const KEY_TYPES = Object.freeze(["vibe", "api", "code"]);

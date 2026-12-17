@@ -11,15 +11,17 @@
  *
  *   MISTRAL_VIBE_KEY   the Plan key: a Vibe key, created at chat.mistral.ai →
  *                      Code › Extensions › Vibe CLI (whoami: plan_type CHAT).
- *                      Its usage bills the Vibe allowance.
  *   MISTRAL_API_KEY    an API key from the Console (whoami: plan_type API).
- *                      Its usage bills the API allowance.
+ * Either kind draws the Vibe allowance through the plugin and the API
+ * allowance without the attribution; the kind only decides which models the
+ * key may run.
  *
  * With only one of them the suite runs once, for whatever kind of key that
  * is: the tests read the kind off whoami and adapt. With both, each key gets
- * its own `node --test test/live.test.mjs` process, so the pool test answers
- * for each allowance on its own: a Vibe key's completion has to move
- * vibe_budget and an API key's api_budget.
+ * its own `node --test test/live.test.mjs` process, so the pool tests answer
+ * for each key on its own: through the plugin a completion has to move
+ * vibe_budget for either kind, and without the attribution it has to move
+ * api_budget for either kind (the attribution decides the pool, not the key).
  *
  * Every other variable in `.env.local` reaches the test processes as well,
  * so network settings live there too: MISTRAL_UPSTREAM_BASE,
@@ -44,7 +46,12 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { DEFAULT_USER_AGENT, identifyKey } from "../src/core.mjs";
+import {
+  askWhoamiAgain,
+  DEFAULT_USER_AGENT,
+  identifyKey,
+  PREFLIGHT_ATTEMPTS,
+} from "../src/core.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const KEYS_FILE = join(root, ".env.local");
@@ -62,9 +69,6 @@ const PROXY_VARIABLES = [
 
 /** The shortest piece of a key that is redacted (see redact). */
 const PIECE = 8;
-
-/** Whoami reads before a key counts as unreachable: a proxy's first connection is often the slow one. */
-const PREFLIGHT_ATTEMPTS = 3;
 
 /** `NAME=value` lines of a dotenv-style file; comments and blanks skipped. */
 function loadDotenv(file) {
@@ -222,10 +226,12 @@ async function askWhoami(run, env) {
  */
 async function typeOf(run, env) {
   let info;
-  for (let attempt = 1; ; attempt += 1) {
+  let reads = 0;
+  while (askWhoamiAgain(info, reads)) {
     info = await askWhoami(run, env);
-    if (unreachable(info) || attempt === PREFLIGHT_ATTEMPTS) return info;
+    reads += 1;
   }
+  return info;
 }
 
 /** True when whoami gave no answer at all, as against refusing the key. */

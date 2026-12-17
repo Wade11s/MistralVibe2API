@@ -181,7 +181,7 @@ CLI 发什么模型名，读 3.2.4 的源码（`vibe/core/config/vibe_schema.py`
 
 不在 Vibe 表面、只在 `/v1/models` 里的（2026-12-18，Vibe key 的 66 个 id 中 40 个可 chat）：`codestral-2508`、`codestral-latest`、`mistral-code-latest`、`ministral-3b/8b/14b-2512`、`mistral-large-2512`、`mistral-small-2603`、`magistral-medium-latest`、`magistral-small-latest`、`voxtral-small-2507` 等。`zai-glm-5-4`（[官方模型页](https://docs.mistral.ai/models/zai-glm-5-4)，GA，1M，仅文本，定价同 GLM 5.3）当天只在 API key 的 `/v1/models` 里出现，不在 Vibe 表面目录里。
 
-插件读目录时按 CLI 目录层（`layers/model_catalog.py`）的规则过滤：带 `requires`（套餐锁定）、`provider` 不是 `mistral`、或不支持 function calling 的条目都不进模型列表——CLI 自己也不会运行它们，路由选中只会失败。目录写明的能力（视觉、推理档位、上下文）**双向生效**，与 `/v1/models` 那一层的规则一致。
+插件读目录时按 CLI 目录层（`layers/model_catalog.py`）的规则过滤：带 `requires`（套餐锁定）、`provider` 不是 `mistral`、或不支持 function calling 的条目都不进模型列表——CLI 自己也不会运行它们，路由选中只会失败。与 CLI 的默认值一致，条目**没有写明**的能力视为不具备：`capabilities` 块缺失或缺 `function_calling` 的条目不进列表，没写 `vision` 的条目视为不接受图像；`parameters.reasoning` 为空列表表示只有“关闭”一个档位（即不推理），未设置时才沿用静态目录的值。目录写明的能力（视觉、推理档位、上下文）**双向生效**，与 `/v1/models` 那一层的规则一致。
 
 **关于 `-vibe-free` 的实测结论**：它与普通版 `zai-glm-5-3-flash` 的响应头、usage、限流逐字段一致，目录条里也没有任何 pricing/free 字段，而 GLM 5.3 Flash 在 API 定价页明码标价（$0.15/M in、$0.5/M out）。它的上下文被砍到 256K、aliases 挂着普通版 id——形态上是"免费套餐用户的降配路由"，**不是不消耗额度的白嫖通道**。
 
@@ -522,7 +522,7 @@ cp .env.local.example .env.local && chmod 600 .env.local   # 然后填值
 
 两把都填时 `npm run test:live` 为每把 key 各起一个进程，开跑前先用 whoami 报出它的真实类型（填反了一眼可见），并把输出里的 key 全部脱敏；只填一把则只跑一遍，类型自动识别。shell 里已导出的同名变量优先于文件。真实的 key 不要写进任何被跟踪的文件——`test/package.test.mjs` 会检查 `.env.local` 确实被忽略，以及已跟踪的文件里没有 key 形态的字符串。
 
-**网络**：`.env.local` 里的其它变量（`HTTPS_PROXY`、`MISTRAL_UPSTREAM_BASE`、`MISTRAL_CONSOLE_BASE` 等）也会传给测试进程。需要代理才能连上 Mistral 的网络，把 `HTTPS_PROXY=…` 写进去即可——Node 的 `fetch` 默认不读代理变量，启动器检测到后会带上 `NODE_USE_ENV_PROXY=1` 重启自己一次（需要 Node ≥ 24.5）。whoami 完全连不上时启动器会直接停下并说明原因，不让每把 key 白等几分钟的连接超时；`LIVE_FORCE=1` 可强制继续。
+**网络**：`.env.local` 里的其它变量（`HTTPS_PROXY`、`MISTRAL_UPSTREAM_BASE`、`MISTRAL_CONSOLE_BASE` 等）也会传给测试进程。需要代理才能连上 Mistral 的网络，把 `HTTPS_PROXY=…` 写进去即可——Node 的 `fetch` 默认不读代理变量，启动器检测到后会带上 `NODE_USE_ENV_PROXY=1` 重启自己一次（需要 Node ≥ 24.5）。whoami 完全连不上时（代理首次连接常会慢，所以最多试 3 次；一旦得到应答就不再重试）启动器会直接停下并说明原因，不让每把 key 白等几分钟的连接超时；`LIVE_FORCE=1` 可强制继续。
 
 覆盖内容：
 

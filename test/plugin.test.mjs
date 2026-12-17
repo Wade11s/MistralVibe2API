@@ -847,6 +847,7 @@ test("provider.models combines the Vibe catalog with other upstream chat models"
                 label: "Mistral Medium 3.5",
                 aliases: ["mistral-vibe-cli-latest"],
                 max_context_length: 262144,
+                capabilities: { completion_chat: true, function_calling: true, vision: true },
               },
             ],
           })
@@ -910,6 +911,7 @@ test("provider.models keeps the Vibe catalog when /v1/models fails", async () =>
                 label: "Mistral Medium 3.5",
                 aliases: ["mistral-vibe-cli-latest"],
                 max_context_length: 262144,
+                capabilities: { completion_chat: true, function_calling: true, vision: true },
               },
             ],
           })

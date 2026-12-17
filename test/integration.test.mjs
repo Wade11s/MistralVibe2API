@@ -104,11 +104,13 @@ function startMockMistral() {
                 label: "Mistral Medium 3.5",
                 aliases: ["mistral-vibe-cli-latest"],
                 max_context_length: 262144,
+                capabilities: { completion_chat: true, function_calling: true, vision: true },
               },
               {
                 id: "zai-glm-5-3-flash-vibe-free",
                 label: "GLM 5.3 Flash (Vibe Free)",
                 max_context_length: 262144,
+                capabilities: { completion_chat: true, function_calling: true, vision: true },
               },
               // a preview listed for every key (live catalog, 2026-12-18)
               {
