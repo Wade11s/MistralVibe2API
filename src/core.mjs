@@ -848,6 +848,11 @@ export function openAIModelsFromUpstream(data, baseModels) {
  * no `capabilities` block, or with one that omits `function_calling`, is not
  * runnable ("Server-side every field is present" — the live endpoint always
  * sends the block).
+ *
+ * One check goes beyond the CLI: an entry that says `completion_chat: false`
+ * is dropped too, even with function calling. The CLI defines that flag but
+ * never reads it in the catalog layer; here a router could pick the entry and
+ * fail the request, so an explicit "no chat" is taken at its word.
  */
 export function runnableCatalogEntry(entry) {
   if (!entry || typeof entry !== "object") return false;

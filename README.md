@@ -529,7 +529,7 @@ cp .env.local.example .env.local && chmod 600 .env.local   # 然后填值
 - **单元/契约**：头改写（`accept-encoding`、UA、`x-affinity`）、请求体 CLI 形态（`TelemetryRequestMetadata` 字段与顺序、保留客户端 metadata、`stream_options` 删除、`parallel_tool_calls`、SDK 字段顺序、Python 风格 JSON、会话/message id 派生）、Anthropic ⇄ OpenAI 双向转换（tool_use / thinking / 缓存字段）、SSE 编解码、计费端点与成本公式（CLI 同款）、包与插件契约、目录与价格表一致性
 - **全链路模拟**（`test/integration.test.mjs`）：一个 mock Mistral 上跑完登录（含 key 类型识别）→ 供应商声明 → 模型目录 → loader fetch（普通/流式/工具调用，校验 Vibe 指纹、完整 metadata、会话 id 与 `x-affinity`、`accept-encoding`，含 Request 对象 / 字节 / 流式 body 各种形状）→ usage 读数，无需 key 和网络
 - **端到端**（mock 上游）：流式/非流式透传、错误透传、模型别名、`/usage` 统计聚合、反代的 CLI 形态改写与会话亲和头
-- **线上回归**（`test/live.test.mjs`，需 key）：模型列表、Vibe 表面模型名、工具调用、流式、自动缓存命中、billing 双池、插件 usage 钩子读真实数据、客户端指纹防漂移，以及**经插件发一次请求后记的是该 key 自己的额度池**（读池→请求→再读池）。聊天模型从 CLI 内置默认 `mistral-large-4-0` 起按 key 实际能用的模型探测；`mistral-vibe-cli-latest` 被套餐拒绝（403 / 404）时跳过并打印原因，而不是失败
+- **线上回归**（`test/live.test.mjs`，需 key）：模型列表、Vibe 表面模型名、工具调用、流式、自动缓存命中、billing 双池、插件 usage 钩子读真实数据、客户端指纹防漂移，以及两条额度池断言：**经插件发一次请求 → 只有 Vibe 池上涨；不带归属标记发一次 → 只有 API 池上涨**（两种 key 都如此）。聊天模型从 CLI 内置默认 `mistral-large-4-0` 起按 key 实际能用的模型探测；`mistral-vibe-cli-latest` 被套餐拒绝（403 / 404）时跳过并打印原因，而不是失败
 
 ### CI（GitHub Actions）
 

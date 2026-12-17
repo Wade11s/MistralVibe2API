@@ -390,34 +390,34 @@ const samePools = (a, b) =>
  * Billing lags a response by a few seconds, so a reading taken sooner can
  * still be moving under requests that are already over — and the tests
  * before the pool ones send plenty. (Measured 2026-12-18: a charge landed
- * within about 8s.) A read that fails is not a sign of stillness: it is
- * retried, and the last good reading is what the next one is compared with.
+ * within about 8s.) A read that fails is not a sign of stillness: the last
+ * good reading is what the next one is compared with, and a first read that
+ * fails is retried rather than taken for an unreadable budget.
  */
 async function settledPools() {
-  let last = await readPools();
-  if (!last) return null;
+  let last = null;
   let calm = 0;
   for (let i = 0; i < 30 && calm < 2; i += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 3000));
+    if (i > 0) await new Promise((resolve) => setTimeout(resolve, 3000));
     const now = await readPools();
-    if (now) {
-      calm = samePools(now, last) ? calm + 1 : 0;
-      last = now;
-    }
+    if (!now) continue;
+    calm = samePools(now, last) ? calm + 1 : 0;
+    last = now;
   }
   return last;
 }
 
 /**
- * Sends `body` and returns the pool readings once the charge has landed
- * and both pools are still again.
+ * Returns the pool readings once the charge of a request already sent has
+ * landed and both pools are still again.
  *
  * Stillness alone cannot tell a charge that has not landed from one that
  * has: right after the probe both pools still read the baseline. So the
  * reading must also have moved, on the pool the request is expected to
- * bill. Returns null when the budget stays unreadable.
+ * bill. Returns null when the budget stays unreadable or the pool never
+ * moves within the wait.
  */
-async function chargedPools(before, pool, send) {
+async function chargedPools(before, pool) {
   let last = before;
   let calm = 0;
   for (let i = 0; i < 40 && calm < 2; i += 1) {
@@ -462,9 +462,13 @@ test("a completion through the plugin is billed to the Vibe allowance, whatever 
     t.skip(`whoami did not type the key (${JSON.stringify(info)}); pool unknown`);
     return;
   }
+  // The model is chosen before the baseline is read: a filtered run (one
+  // test only) has not filled the cache yet, and ensureSetup's probes are
+  // plain unattributed requests that bill the API pool — read before them,
+  // the baseline would be too low for the "must not move" check below.
+  const { model } = await ensureSetup();
   const before = await stillPoolsOrSkip(t);
   if (!before) return;
-  const { model } = await ensureSetup();
 
   const plugin = (await import("../index.mjs")).default;
   const hooks = await plugin.server({ client: {} }, { upstreamBase: BASE });
@@ -491,9 +495,10 @@ test("a completion without the attribution is billed to the API allowance, whate
   // allowance. That is what any third-party tool gets, and where Mistral's
   // 2026-12-01 rule points usage from non-Mistral products. Measured on
   // 2026-12-18 with a Vibe key and with an API key of one account.
+  // The model is chosen before the baseline, as in the test above.
+  const { model } = await ensureSetup();
   const before = await stillPoolsOrSkip(t);
   if (!before) return;
-  const { model } = await ensureSetup();
 
   const reply = await chat(probeBody(model));
   assert.equal(reply.status, 200, `${model} answered 200 (${JSON.stringify(reply.json).slice(0, 300)})`);

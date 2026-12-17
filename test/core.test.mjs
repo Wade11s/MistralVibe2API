@@ -315,7 +315,11 @@ test("vibeCatalogFromUpstream keeps only what the plan may run", async () => {
       { id: "bare", label: "Bare", max_context_length: 1048576 },
       // a block that omits function_calling says no more than a bare entry
       { id: "half", label: "Half", capabilities: { vision: true } },
-      runnable("not-chat", "Not Chat", { capabilities: { completion_chat: false } }),
+      // an explicit "no chat" is dropped even though tool calling is stated:
+      // the CLI never reads completion_chat, this proxy does
+      runnable("not-chat", "Not Chat", {
+        capabilities: { completion_chat: false, function_calling: true },
+      }),
     ],
   });
   assert.deepEqual(Object.keys(merged).sort(), [

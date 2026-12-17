@@ -161,10 +161,10 @@ const MistralVibePlugin = async (input, options = {}) => {
             {
               type: "password",
               key: "apiKey",
-              // A Vibe key (chat.mistral.ai → Code › Extensions › Vibe CLI) is
-              // Either kind signs in. Both bill the Vibe allowance through
-              // the plugin (every completion carries the CLI's attribution);
-              // the kind decides which models the key may run (see README).
+              // Either kind of key signs in. Both bill the Vibe allowance
+              // through the plugin (every completion carries the CLI's
+              // attribution); the kind decides which models the key may run
+              // (see README).
               message: "Mistral key: a Vibe key (recommended) or an API key",
               placeholder: "mstrl_…（推荐 Vibe key；API key 也可登录，两种 key 经本插件都记 Vibe 额度）",
               validate: (value) =>
@@ -188,7 +188,7 @@ const MistralVibePlugin = async (input, options = {}) => {
                 error: `Mistral refused the key (${info.status}); check it and try again`,
               };
             }
-            const keyType = info.keyType; // "vibe" | "api" | "unknown"
+            const keyType = info.keyType; // "vibe" | "api" | "code" | "unknown"
             const tail = key.length > 4 ? `…${key.slice(-4)}` : key;
             return {
               type: "success",
