@@ -531,9 +531,15 @@ test("usage hook stays empty without a usageUrl", async () => {
 
 /**
  * A mock serving whoami (console) and the billing endpoints (api), with the
- * whoami plan_type and the budget shape configurable.
+ * whoami plan_type, the budget shape and the size of the Vibe allowance
+ * configurable.
  */
-function startAccountMock({ planType = "CHAT", planName = "INDIVIDUAL", budget = true } = {}) {
+function startAccountMock({
+  planType = "CHAT",
+  planName = "INDIVIDUAL",
+  budget = true,
+  vibeBudget = 300,
+} = {}) {
   const seen = [];
   const server = http.createServer((req, res) => {
     const chunks = [];
@@ -557,7 +563,7 @@ function startAccountMock({ planType = "CHAT", planName = "INDIVIDUAL", budget =
           JSON.stringify({
             vibe_budget: {
               usage_percentage: 13.92,
-              initial_budget: 300,
+              initial_budget: vibeBudget,
               currency: "USD",
               reset_at: RESET_AT,
               payg_enabled: false,
@@ -660,7 +666,9 @@ test("keyPreference=vibe counts the Vibe pool on a Vibe key and stands an API ke
     // Full standby: nothing counts, so routing keeps to the Vibe key while
     // it has room — a counting 0.9% window would otherwise pull traffic to
     // this key. Both pools still show on the card, and the key is still
-    // there for failover once the Vibe pool is spent.
+    // there for failover when the Vibe key itself cannot serve (refused,
+    // rate-limited) — though not to draw on another allowance: what it
+    // forwards carries the attribution too (see the api-preference test).
     assert.equal(vibe2.aside, true, "a standby Vibe key shows the Vibe pool aside");
     assert.equal(api2.aside, true, "a standby API key counts nothing");
   } finally {
@@ -668,7 +676,7 @@ test("keyPreference=vibe counts the Vibe pool on a Vibe key and stands an API ke
   }
 });
 
-test("keyPreference=api stands a Vibe key by and prefers the API key", async () => {
+test("keyPreference=api stands a Vibe key by and seats the API key, which still counts the Vibe pool", async () => {
   const mock = await startAccountMock({ planType: "CHAT" });
 
   try {
@@ -690,14 +698,42 @@ test("keyPreference=api stands a Vibe key by and prefers the API key", async () 
       key: "k",
       metadata: { keyType: "api" },
     }));
-    const [, api] = apiKey.windows;
-    assert.equal(api.aside, false, "the API pool counts on an API key");
+    // Measured 2026-12-18: a completion carrying the attribution bills the
+    // Vibe allowance with an API key as with a Vibe key. The kind of key
+    // seats; the pool a serving account counts is the one its requests draw.
+    const [vibe2, api2] = apiKey.windows;
+    assert.equal(vibe2.aside, false, "a serving API key counts the Vibe pool");
+    assert.equal(api2.aside, true, "the API pool only displays");
   } finally {
     mock.server.close();
   }
 });
 
-test("keyPreference=quota lets every key's own pool count", async () => {
+test("an account with no Vibe allowance counts the API pool instead", async () => {
+  // The pool a serving account counts is the one its attributed requests
+  // draw: the Vibe pool where the account has one. An account without a Vibe
+  // allowance has nowhere else to bill to, so its API pool counts.
+  const mock = await startAccountMock({ planType: "API", vibeBudget: 0 });
+
+  try {
+    const hooks = await plugin.server({ client: mockClient }, {
+      upstreamBase: `http://127.0.0.1:${mock.port}/v1`,
+      consoleBase: `http://127.0.0.1:${mock.port}`,
+    });
+    const usage = await hooks.auth.usage(async () => ({
+      type: "api",
+      key: "k",
+      metadata: { keyType: "vibe" },
+    }));
+    const [vibe, api] = usage.windows;
+    assert.equal(vibe.aside, true, "an empty Vibe pool only displays");
+    assert.equal(api.aside, false, "the API pool counts");
+  } finally {
+    mock.server.close();
+  }
+});
+
+test("keyPreference=quota seats both kinds, each counting the pool its requests draw", async () => {
   const mock = await startAccountMock({ planType: "CHAT" });
 
   try {
@@ -713,8 +749,10 @@ test("keyPreference=quota lets every key's own pool count", async () => {
         metadata: { keyType },
       }));
       const [vibe, api] = usage.windows;
+      // Both kinds serve, and both draw the Vibe pool: what the plugin
+      // forwards always carries the attribution.
       assert.equal(vibe.aside, false, `${keyType} key: the Vibe pool counts`);
-      assert.equal(api.aside, false, `${keyType} key: the API pool counts`);
+      assert.equal(api.aside, true, `${keyType} key: the API pool only displays`);
     }
   } finally {
     mock.server.close();

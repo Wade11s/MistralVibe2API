@@ -39,7 +39,6 @@ import {
   fetchBilling,
   identifyKey,
   MODEL_PRICES,
-  poolForKeyType,
   sanitizeHeaders,
   UPSTREAM_BASE,
 } from "../src/core.mjs";
@@ -380,58 +379,106 @@ async function readPools() {
   };
 }
 
-test("a completion through the plugin is billed to the key's own allowance pool", live, async (t) => {
-  // The bug this guards: Mistral bills a completion to the Vibe allowance
-  // only when the request carries the CLI's attribution (metadata.call_source);
-  // the same Vibe key without it is billed to the API allowance. Measured,
-  // not assumed: read both pools, complete once through the plugin's loader
-  // fetch, read them again, and see which one moved.
+const samePools = (a, b) =>
+  Boolean(a && b) && a.vibe_budget === b.vibe_budget && a.api_budget === b.api_budget;
+
+/**
+ * Reads both pools until two reads 3s apart agree, and returns that read.
+ * Billing lags a response by a few seconds, so a reading taken sooner can
+ * still be moving under requests that are already over — and the tests
+ * before the pool ones send plenty. (Measured 2026-12-18: settled within
+ * about 8s.)
+ */
+async function settledPools() {
+  let last = await readPools();
+  let calm = 0;
+  for (let i = 0; i < 30 && calm < 2; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    const now = (await readPools()) ?? last;
+    calm = samePools(now, last) ? calm + 1 : 0;
+    last = now;
+  }
+  return last;
+}
+
+/** A cold prompt: a per-run nonce keeps its cost off any earlier reading. */
+function probeBody(model) {
+  const nonce = Math.random().toString(36).slice(2);
+  return {
+    model,
+    messages: [{ role: "user", content: `Pool probe ${nonce}: reply with just: OK` }],
+    max_tokens: 8,
+  };
+}
+
+/** The pool tests start from still pools, or skip saying why. */
+async function stillPoolsOrSkip(t) {
+  const before = await settledPools();
+  if (!before) t.skip("budget endpoint not readable with this key (no usage permission)");
+  return before;
+}
+
+test("a completion through the plugin is billed to the Vibe allowance, whatever kind of key", live, async (t) => {
+  // The attribution is what bills the Vibe allowance, and the plugin puts it
+  // on every completion. Measured, not assumed: read both pools once they
+  // are still, complete once through the plugin's loader fetch, read them
+  // again until they are still, and see which one moved. Measured on
+  // 2026-12-18 with a Vibe key and with an API key of one account: both
+  // moved vibe_budget and left api_budget alone. (That an API key always
+  // bills the API pool was this suite's belief until then; it rested on a
+  // run made before the attribution was known.)
   const info = await identifyKey(API_KEY, {});
   if (info.keyType !== "vibe" && info.keyType !== "api") {
     t.skip(`whoami did not type the key (${JSON.stringify(info)}); pool unknown`);
     return;
   }
-  const before = await readPools();
-  if (!before) {
-    t.skip("budget endpoint not readable with this key (no usage permission)");
-    return;
-  }
+  const before = await stillPoolsOrSkip(t);
+  if (!before) return;
   const { model } = await ensureSetup();
 
   const plugin = (await import("../index.mjs")).default;
   const hooks = await plugin.server({ client: {} }, { upstreamBase: BASE });
   const loaded = await hooks.auth.loader(async () => ({ type: "api", key: API_KEY }));
-  // A per-run nonce keeps the prompt cold, so the whole cost lands after
-  // `before` was read.
-  const nonce = Math.random().toString(36).slice(2);
   const response = await loaded.fetch(`${BASE}/chat/completions`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      model,
-      messages: [{ role: "user", content: `Pool probe ${nonce}: reply with just: OK` }],
-      max_tokens: 16,
-    }),
+    body: JSON.stringify(probeBody(model)),
   });
   const text = await response.text();
   assert.equal(response.status, 200, `${model} answered 200 (${text.slice(0, 300)})`);
 
-  // Billing lags the response by a few seconds.
-  let after = before;
-  for (let i = 0; i < 20; i += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 3000));
-    after = (await readPools()) ?? after;
-    if (after.vibe_budget !== before.vibe_budget || after.api_budget !== before.api_budget) break;
-  }
-  const own = poolForKeyType(info.keyType);
-  const other = own === "vibe_budget" ? "api_budget" : "vibe_budget";
+  const after = await settledPools();
   assert.ok(
-    after[own] > before[own],
-    `${own} moved for a ${info.keyType} key (${before[own]} -> ${after[own]})`
+    after.vibe_budget > before.vibe_budget,
+    `vibe_budget moved for a ${info.keyType} key (${before.vibe_budget} -> ${after.vibe_budget})`
   );
   assert.equal(
-    after[other],
-    before[other],
-    `${other} must not move for a ${info.keyType} key (${before[other]} -> ${after[other]})`
+    after.api_budget,
+    before.api_budget,
+    `api_budget must not move for a ${info.keyType} key (${before.api_budget} -> ${after.api_budget})`
+  );
+});
+
+test("a completion without the attribution is billed to the API allowance, whatever kind of key", live, async (t) => {
+  // The same key and the CLI's User-Agent, but no metadata: the API
+  // allowance. That is what any third-party tool gets, and where Mistral's
+  // 2026-12-01 rule points usage from non-Mistral products. Measured on
+  // 2026-12-18 with a Vibe key and with an API key of one account.
+  const before = await stillPoolsOrSkip(t);
+  if (!before) return;
+  const { model } = await ensureSetup();
+
+  const reply = await chat(probeBody(model));
+  assert.equal(reply.status, 200, `${model} answered 200 (${JSON.stringify(reply.json).slice(0, 300)})`);
+
+  const after = await settledPools();
+  assert.ok(
+    after.api_budget > before.api_budget,
+    `api_budget moved (${before.api_budget} -> ${after.api_budget})`
+  );
+  assert.equal(
+    after.vibe_budget,
+    before.vibe_budget,
+    `vibe_budget must not move (${before.vibe_budget} -> ${after.vibe_budget})`
   );
 });

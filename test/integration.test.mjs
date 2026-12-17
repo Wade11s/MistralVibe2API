@@ -407,14 +407,18 @@ test("keyPreference=api flips which key type is standby", async () => {
 
     const apiKey = await hooks.auth.methods[0].authorize({ apiKey: "apikey" });
     const apiUsage = await hooks.auth.usage(async () => saved(apiKey));
+    // The seated API key still draws the Vibe pool: what the plugin forwards
+    // carries the attribution, with any kind of key (measured 2026-12-18)
+    const vibeWindow = apiUsage.windows.find((w) => w.name === "Vibe Code");
     const apiWindow = apiUsage.windows.find((w) => w.name === "API");
-    assert.equal(apiWindow.aside, false, "the API pool counts on the preferred type");
+    assert.equal(vibeWindow.aside, false, "a serving API key counts the Vibe pool");
+    assert.equal(apiWindow.aside, true, "the API pool only displays");
   } finally {
     mock.server.close();
   }
 });
 
-test("keyPreference=quota lets both key types count their own pool", async () => {
+test("keyPreference=quota seats both key types, each counting the Vibe pool", async () => {
   const mock = await startMockMistral();
 
   try {
@@ -426,11 +430,10 @@ test("keyPreference=quota lets both key types count their own pool", async () =>
     for (const key of ["vibekey", "apikey"]) {
       const signedIn = await hooks.auth.methods[0].authorize({ apiKey: key });
       const usage = await hooks.auth.usage(async () => saved(signedIn));
-      assert.equal(
-        usage.windows.every((w) => w.aside === false),
-        true,
-        `${key}: both pools count under quota`
-      );
+      const vibe = usage.windows.find((w) => w.name === "Vibe Code");
+      const api = usage.windows.find((w) => w.name === "API");
+      assert.equal(vibe.aside, false, `${key}: the Vibe pool counts under quota`);
+      assert.equal(api.aside, true, `${key}: the API pool only displays`);
     }
   } finally {
     mock.server.close();

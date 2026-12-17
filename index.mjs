@@ -34,7 +34,6 @@ import {
   loadConfig,
   MODELS,
   openAIModelsFromUpstream,
-  poolForKeyType,
   sanitizeHeaders,
   sessionIdFromHeaders,
   terminalEmulatorFromEnv,
@@ -120,17 +119,24 @@ const MistralVibePlugin = async (input, options = {}) => {
   }
 
   /**
-   * Which pool routing reads for this account, under the preference:
-   * "quota" counts every key's own pool (routing balances by what is
-   * left), while "vibe"/"api" count only the preferred type's pool — the
-   * other type gets "none", its windows all aside: shown on the card but
-   * never pulling traffic, still there for failover once the preferred
-   * pool is spent.
+   * Which pool routing reads for this account, under the preference.
+   *
+   * Every request the plugin forwards carries the CLI's attribution, and
+   * that — not the kind of key — is what bills a completion to the Vibe
+   * allowance: measured 2026-12-18 on one account with a Vibe key and an API
+   * key, each once with the attribution and once without. So an account that
+   * serves counts the pool its requests draw: the Vibe pool where the account
+   * has one, else the API pool (an account without a Vibe allowance has
+   * nowhere else to bill to). The kind of key only decides who serves: under
+   * "vibe" or "api" the other kind gets "none", all its windows aside — shown
+   * on the card, never read, still there for failover — and "quota" seats both
+   * kinds. An untyped key seats like a Vibe key.
    */
-  function countingPool(keyType, preference) {
-    if (preference === "quota") return "all";
-    const own = poolForKeyType(keyType);
-    return own === poolForKeyType(preference) ? own : "none";
+  function countingPool(keyType, preference, budget) {
+    const kind = keyType === "api" ? "api" : "vibe";
+    if (preference !== "quota" && kind !== preference) return "none";
+    const vibeAllowance = Number(budget?.vibe_budget?.initial_budget) || 0;
+    return vibeAllowance > 0 ? "vibe_budget" : "api_budget";
   }
 
   return {
@@ -309,7 +315,7 @@ const MistralVibePlugin = async (input, options = {}) => {
           }
           const windows = budgetToWindows(
             billing.budget,
-            countingPool(keyType, opts.keyPreference)
+            countingPool(keyType, opts.keyPreference, billing.budget)
           );
           if (!windows.length) return plan ? { plan } : {};
           return { plan, windows };

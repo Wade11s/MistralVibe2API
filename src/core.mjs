@@ -22,7 +22,10 @@
  * two apart is that attribution: measured on 2026-11-30 against
  * /v1/billing/budget, a completion carrying `metadata.call_source` is billed
  * to the Vibe pool, the same key's completion without it to the API pool
- * (User-Agent and model name change nothing). So the proxy rewrites every
+ * (User-Agent and model name change nothing). Re-measured 2026-12-18 with an
+ * API key of the same account: the kind of key changes nothing either —
+ * carrying the attribution, an API key's completion billed the Vibe pool too.
+ * So the proxy rewrites every
  * request to look exactly like the Vibe CLI: same endpoint, same bearer key,
  * same User-Agent, the CLI's attribution on the body, and nothing that names
  * the harness in front of it.
@@ -110,7 +113,9 @@ export const VIBE_CLIENT_NAME = "vibe";
  * Measured 2026-11-30 against /v1/billing/budget with a Vibe key:
  * {call_source: "vibe_code"} -> Vibe pool; {} / {host_kind} / {foo: bar} /
  * no metadata -> API pool. The value was not checked ("other" billed the Vibe
- * pool too); the key's presence was.
+ * pool too); the key's presence was. Re-measured 2026-12-18 with an API key
+ * of the same account, one completion each way: with it the Vibe pool moved,
+ * without it the API pool — the kind of key does not decide the pool.
  */
 export const VIBE_CALL_SOURCE = "vibe_code";
 
@@ -976,7 +981,12 @@ function keyTypeForPlanType(planType) {
  * Mistral issues keys for different product areas: Vibe keys (created at
  * chat.mistral.ai → Code › Extensions › Vibe CLI) and API keys (created in
  * the Console). Both call the same endpoints and sit on the same account
- * with its two allowance pools.
+ * with its two allowance pools, and — measured 2026-12-18 with one of each —
+ * are billed by the request's attribution, not by their kind (see
+ * VIBE_CALL_SOURCE). The kind still differs in what the key may run: on
+ * 2026-12-18 the Vibe-surface catalog locked `zai-glm-5-3-flash-vibe-free`
+ * behind a higher plan for the API key, and `/v1/models` listed `zai-glm-5-4`
+ * for the API key only.
  *
  * The discriminator is the whoami endpoint the CLI itself uses
  * (vibe/setup/auth/whoami.py): it answers `plan_type` CHAT for a Vibe key,
@@ -1020,15 +1030,6 @@ export async function identifyKey(apiKey, opts = {}) {
   }
 }
 
-/** The allowance pool a key's own usage is billed to. */
-export function poolForKeyType(keyType) {
-  return keyType === "api" ? "api_budget" : "vibe_budget";
-}
-
-/** The other pool, shown for context but never billed by this key. */
-export function otherPool(pool) {
-  return pool === "api_budget" ? "vibe_budget" : "api_budget";
-}
 /* ------------------------------------------------------------------ */
 /* Billing: what the Vibe CLI's own account read uses                 */
 /* ------------------------------------------------------------------ */
