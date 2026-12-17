@@ -187,7 +187,7 @@ test("POST /v1/chat/completions streams through with the Vibe fingerprint", asyn
     assert.equal(sent.metadata.call_source, VIBE_ATTRIBUTION.call_source);
     assert.equal(sent.metadata.host_kind, VIBE_ATTRIBUTION.host_kind);
     assert.equal(sent.metadata.user_plan, "Pro", "whoami said CHAT / INDIVIDUAL");
-    assert.equal(sent.metadata.version, "3.1.5");
+    assert.equal(sent.metadata.version, "3.2.4");
     // the session rides as x-affinity, and is the body's own
     assert.equal(seen.headers["x-affinity"], sent.metadata.session_id);
     // the client's accept-encoding gave way to the CLI's

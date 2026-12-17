@@ -7,7 +7,7 @@
  */
 
 import assert from "node:assert/strict";
-import { execFileSync, execSync } from "node:child_process";
+import { execFileSync, execSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -87,6 +87,7 @@ test("package.json points npm and magpie at the maintained fork", () => {
 test("every tracked source file parses as ESM", async () => {
   const files = [
     "index.mjs",
+    "scripts/live.mjs",
     ...readdirSync(join(root, "src")).map((f) => `src/${f}`),
   ];
   for (const file of files) {
@@ -114,4 +115,25 @@ test("no tracked file carries a key-shaped secret", () => {
     }
   }
   assert.deepEqual(offenders, [], `no key-shaped strings in: ${offenders.join(", ")}`);
+});
+
+test("the local keys file is git-ignored and never packed", (t) => {
+  // `npm run test:live` reads keys from .env.local (see .env.local.example).
+  // Real keys live there, so it must never be tracked or packed. The rule is
+  // checked with git itself rather than by reading .gitignore: git is what
+  // decides what a `git add -A` would pick up.
+  const result = spawnSync("git", ["check-ignore", "--quiet", "--", ".env.local"], {
+    cwd: root,
+    encoding: "utf8",
+  });
+  if (result.error?.code === "ENOENT") {
+    t.skip("git is not installed here");
+    return;
+  }
+  assert.equal(result.status, 0, ".env.local matches an ignore rule in .gitignore");
+  assert.deepEqual(
+    (pkg.files ?? []).filter((file) => /(^|\/)\.env/.test(file)),
+    [],
+    "no .env file is in the npm files list"
+  );
 });

@@ -9,11 +9,13 @@
  * body — which is what bills the Vibe allowance rather than the API one —
  * and with every header that could name the calling harness stripped.
  *
- * Every account's key is typed — Vibe key or API key — at login and, for
- * accounts that predate the typing, on first use: the type is written back
- * to the account so it costs one whoami call per key, not one per read. The
- * usage hook then reports the allowance pool that key's usage is actually
- * billed to, which is what the routing preference keys off.
+ * Every account's key is typed — Vibe key, API key, or Mistral Code key —
+ * at login and, for accounts that predate the typing, on first use: the type
+ * is written back to the account so it costs one whoami call per key, not one
+ * per read. The usage hook then reports the allowance pool that requests
+ * through this plugin are billed to — the Vibe pool, whatever kind of key:
+ * the attribution the loader puts on every completion is what bills it — and
+ * the key's kind only decides who serves (see countingPool).
  *
  * Add it with:
  *   magpie plugin add /path/to/MistralVibe2API
@@ -28,10 +30,10 @@ import {
   fetchBilling,
   identifyKey,
   isStreamBody,
+  KEY_TYPES,
   loadConfig,
   MODELS,
   openAIModelsFromUpstream,
-  poolForKeyType,
   sanitizeHeaders,
   sessionIdFromHeaders,
   terminalEmulatorFromEnv,
@@ -87,10 +89,10 @@ const MistralVibePlugin = async (input, options = {}) => {
   async function keyTypeOf(getAuth) {
     const auth = await getAuth();
     const stored = auth?.metadata?.keyType;
-    if (stored === "vibe" || stored === "api") return stored;
+    if (KEY_TYPES.includes(stored)) return stored;
 
     const info = await identifyKey(auth?.key, opts);
-    if (info.keyType !== "vibe" && info.keyType !== "api") return info.keyType;
+    if (!KEY_TYPES.includes(info.keyType)) return info.keyType;
 
     if (client?.auth?.set && auth) {
       try {
@@ -117,17 +119,24 @@ const MistralVibePlugin = async (input, options = {}) => {
   }
 
   /**
-   * Which pool routing reads for this account, under the preference:
-   * "quota" counts every key's own pool (routing balances by what is
-   * left), while "vibe"/"api" count only the preferred type's pool — the
-   * other type gets "none", its windows all aside: shown on the card but
-   * never pulling traffic, still there for failover once the preferred
-   * pool is spent.
+   * Which pool routing reads for this account, under the preference.
+   *
+   * Every request the plugin forwards carries the CLI's attribution, and
+   * that — not the kind of key — is what bills a completion to the Vibe
+   * allowance: measured 2026-12-18 on one account with a Vibe key and an API
+   * key, each once with the attribution and once without. So an account that
+   * serves counts the pool its requests draw: the Vibe pool where the account
+   * has one, else the API pool (an account without a Vibe allowance has
+   * nowhere else to bill to). The kind of key only decides who serves: under
+   * "vibe" or "api" the other kind gets "none", all its windows aside — shown
+   * on the card, never read, still there for failover — and "quota" seats both
+   * kinds. An untyped key seats like a Vibe key.
    */
-  function countingPool(keyType, preference) {
-    if (preference === "quota") return "all";
-    const own = poolForKeyType(keyType);
-    return own === poolForKeyType(preference) ? own : "none";
+  function countingPool(keyType, preference, budget) {
+    const kind = keyType === "api" ? "api" : "vibe";
+    if (preference !== "quota" && kind !== preference) return "none";
+    const vibeAllowance = Number(budget?.vibe_budget?.initial_budget) || 0;
+    return vibeAllowance > 0 ? "vibe_budget" : "api_budget";
   }
 
   return {
@@ -146,23 +155,27 @@ const MistralVibePlugin = async (input, options = {}) => {
       methods: [
         {
           type: "api",
-          label: "Mistral API key",
+          label: "Mistral Vibe key or API key",
           placeholder: "mstrl_…",
           prompts: [
             {
               type: "password",
               key: "apiKey",
-              message: "Mistral API key",
-              placeholder: "mstrl_…（Vibe key 或 API key 均可，登录时会标明类型）",
+              // Either kind of key signs in. Both bill the Vibe allowance
+              // through the plugin (every completion carries the CLI's
+              // attribution); the kind decides which models the key may run
+              // (see README).
+              message: "Mistral key: a Vibe key (recommended) or an API key",
+              placeholder: "mstrl_…（推荐 Vibe key；API key 也可登录，两种 key 经本插件都记 Vibe 额度）",
               validate: (value) =>
                 String(value ?? "").trim() ? undefined : "key is required",
             },
           ],
           /**
            * Validate the key and record what it is. The account is labelled
-           * "vibe · …1f01" or "api · …1f01" so the two kinds are tellable
-           * apart in the account list, and the type is kept in metadata for
-           * the usage hook's pool choice.
+           * "vibe · …1f01", "api · …1f01" or "code · …1f01" so the kinds are
+           * tellable apart in the account list, and the type is kept in
+           * metadata for the usage hook's pool choice.
            */
           async authorize(inputs) {
             const key = String(inputs?.apiKey ?? inputs?.key ?? "").trim();
@@ -175,7 +188,7 @@ const MistralVibePlugin = async (input, options = {}) => {
                 error: `Mistral refused the key (${info.status}); check it and try again`,
               };
             }
-            const keyType = info.keyType; // "vibe" | "api" | "unknown"
+            const keyType = info.keyType; // "vibe" | "api" | "code" | "unknown"
             const tail = key.length > 4 ? `…${key.slice(-4)}` : key;
             return {
               type: "success",
@@ -303,7 +316,7 @@ const MistralVibePlugin = async (input, options = {}) => {
           }
           const windows = budgetToWindows(
             billing.budget,
-            countingPool(keyType, opts.keyPreference)
+            countingPool(keyType, opts.keyPreference, billing.budget)
           );
           if (!windows.length) return plan ? { plan } : {};
           return { plan, windows };

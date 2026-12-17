@@ -2,12 +2,12 @@
  * Shared core for MistralVibe2API.
  *
  * What the official Vibe CLI actually sends (verified against the
- * mistralai/mistral-vibe source, v3.1.5):
+ * mistralai/mistral-vibe source, v3.2.4 — the PyPI wheel of 2026-12-15):
  *
  *   POST https://api.mistral.ai/v1/chat/completions
- *   Authorization: Bearer <Vibe API key>          (key created at
+ *   Authorization: Bearer <Vibe key>              (key created at
  *                                                    chat.mistral.ai/code/extensions)
- *   User-Agent: mistral-client-python/Mistral-Vibe/3.1.5
+ *   User-Agent: mistral-client-python/Mistral-Vibe/3.2.4
  *                                                 (the CLI's own, set over the
  *                                                  mistralai SDK's by
  *                                                  vibe/utils/http.py)
@@ -22,10 +22,37 @@
  * two apart is that attribution: measured on 2026-11-30 against
  * /v1/billing/budget, a completion carrying `metadata.call_source` is billed
  * to the Vibe pool, the same key's completion without it to the API pool
- * (User-Agent and model name change nothing). So the proxy rewrites every
+ * (User-Agent and model name change nothing). Re-measured 2026-12-18 with an
+ * API key of the same account: the kind of key changes nothing either —
+ * carrying the attribution, an API key's completion billed the Vibe pool too.
+ * So the proxy rewrites every
  * request to look exactly like the Vibe CLI: same endpoint, same bearer key,
  * same User-Agent, the CLI's attribution on the body, and nothing that names
  * the harness in front of it.
+ *
+ * 3.1.5 -> 3.2.4, read off the two wheels: on the wire only the version moved
+ * (User-Agent and the body's agent_version / client_version / version). The
+ * mistralai SDK stays pinned at 3.5.0, so the body's field order and encoding
+ * are the same; `x-affinity`, the Accept-Encoding and the metadata key set of
+ * a completion request are untouched (build_request_metadata gained no field:
+ * the new auth_mechanism / auth_mechanism_source / credential_source ride
+ * telemetry events only, never the request body). What did change around it:
+ *
+ * - Since 3.2.2 the CLI signs in with OIDC by default instead of minting a
+ *   long-lived API key. API-key mode stays a supported first class mode
+ *   (`VIBE_AUTH_MECHANISM=api_key`, CI runs, `vibe -p`), and it is that mode
+ *   this proxy impersonates: `Authorization: Bearer <key>`. An OIDC session's
+ *   tokens are short-lived and bound to the CLI's own refresh flow, so a proxy
+ *   given a key cannot stand in for one.
+ * - Since 3.2.2 Mistral Medium 3.5 is no longer a built-in model, and the
+ *   CLI ships a notice that Free and Pro no longer include it
+ *   (vibe/core/config/_retired_medium_3_5.py); the CLI's built-in default is
+ *   Mistral Large 4 (`mistral-large-4-0`). On 2026-12-18 a Pro Vibe key
+ *   still got 200 from it: the retirement is gradual, and the live catalog
+ *   decides.
+ * - The model catalog (`/v1/model-catalog?surface=vibe-code`) lists what the
+ *   key's plan may run plus the models locked behind a higher plan
+ *   (`requires: {"kind": "higher_plan"}`, shown as "Upgrade to use").
  */
 
 import { createHash } from "node:crypto";
@@ -35,8 +62,12 @@ import * as os from "node:os";
 export const UPSTREAM_BASE = "https://api.mistral.ai/v1";
 export const UPSTREAM_ORIGIN = "https://api.mistral.ai";
 
-/** Version of the official Vibe CLI (mistralai/mistral-vibe) this fingerprint mirrors. */
-export const VIBE_CLI_VERSION = "3.1.5";
+/**
+ * Version of the official Vibe CLI (mistralai/mistral-vibe) this fingerprint
+ * mirrors: PyPI `mistral-vibe` 3.2.4, released 2026-12-15. It is the newest
+ * at the time of writing; bump it with the CLI (see README, upgrade notes).
+ */
+export const VIBE_CLI_VERSION = "3.2.4";
 
 /**
  * User-Agent of the official Vibe CLI. The CLI pins mistralai==3.5.0 but
@@ -71,8 +102,8 @@ export const VIBE_ACCEPT_ENCODING = "gzip, deflate, br";
  * How the CLI's TUI (the Rust `vibe-rs` the `vibe` command runs) introduces
  * itself to the app-server over the initialize handshake, and what the
  * app-server then rides on every completion as client_name / client_version
- * (vibe/app_server/_launch_context.py). Read off the TUI binary the 3.1.5
- * wheel ships: its release tag is `vibe@3.1.5`.
+ * (vibe/app_server/_launch_context.py). Read off the TUI binary the 3.2.4
+ * wheel ships: its release tag is `vibe@3.2.4`.
  */
 export const VIBE_CLIENT_NAME = "vibe";
 
@@ -82,7 +113,9 @@ export const VIBE_CLIENT_NAME = "vibe";
  * Measured 2026-11-30 against /v1/billing/budget with a Vibe key:
  * {call_source: "vibe_code"} -> Vibe pool; {} / {host_kind} / {foo: bar} /
  * no metadata -> API pool. The value was not checked ("other" billed the Vibe
- * pool too); the key's presence was.
+ * pool too); the key's presence was. Re-measured 2026-12-18 with an API key
+ * of the same account, one completion each way: with it the Vibe pool moved,
+ * without it the API pool — the kind of key does not decide the pool.
  */
 export const VIBE_CALL_SOURCE = "vibe_code";
 
@@ -581,49 +614,49 @@ export function resolveApiKey(clientHeaders, config) {
 }
 
 /**
- * Static model catalog. Names verified against the live endpoints with a Vibe
- * key: `GET /v1/models` and `GET /v1/model-catalog?surface=vibe-code`.
+ * Static model catalog: what the plugin offers before sign-in, and the
+ * metadata it keeps for models the live catalogs list as well. Sources, all
+ * primary:
  *
- * This list mirrors the Vibe surface exactly (the six models the catalog
- * serves, plus the `mistral-vibe-cli-*` wire names the CLI itself sends — the
- * harness's LocalModelRoute default is `mistral-vibe-cli-latest`, an alias of
- * mistral-medium-latest). Models outside the Vibe surface (codestral,
- * ministral, pixtral, …) are deliberately absent because the CLI never routes
- * to them and they answer on a different rate-limit tier — not because of
- * billing: metering follows `metadata.call_source`, not the model name
- * (measured 2026-12-02 with a Vibe key: `codestral-2508`, which is absent
- * from this list, moved `vibe_budget` and left `api_budget` at 0% when
- * called with the CLI's attribution). After sign-in the plugin merges the
- * account's live catalog over this list anyway.
+ * - the mistral-vibe 3.2.4 wheel: `vibe/core/config/vibe_schema.py`
+ *   (DEFAULT_ACTIVE_MODEL_CONFIG is Mistral Large 4) and the harness's
+ *   known-model table (mistralai_vibe_local_harness/vibe/completion_profile/
+ *   known_models.py: windows, image input, reasoning efforts);
+ * - docs.mistral.ai's model pages and pricing list (read 2026-12-17);
+ * - the Vibe-surface catalog as read with a Vibe key and with an API key
+ *   (2026-12-18): eight entries, the same for both keys, the two Mistral 5
+ *   previews among them; `zai-glm-5-3-flash-vibe-free` locked behind a higher
+ *   plan for the API key.
+ *
+ * Two groups, in the order an agent should reach for them:
+ *
+ * - Mistral's own ids. `mistral-large-4-0` is the CLI's built-in default
+ *   (already in 3.1.5's config, and the only built-in left since 3.2.2).
+ * - The CLI's wire names. `mistral-vibe-cli-fast` is what the CLI sends for
+ *   utility completions (titles, narration, availability probes).
+ *   `mistral-vibe-cli-latest` and `-with-tools` name Mistral Medium 3.5; the
+ *   live catalog still lists the former among that model's aliases
+ *   (2026-12-18). The CLI no longer builds Medium 3.5 in and ships a notice
+ *   that Free and Pro no longer include it, though a Pro Vibe key still got
+ *   200 from it that day. Once it is retired for good the catalog publishes
+ *   its names as aliases of the model replacing it, so which model a wire
+ *   name reaches will then depend on the plan. They are listed with Medium
+ *   3.5's limits, and the live catalog's own entry wins after sign-in.
+ *
+ * Which of these a given key may run is decided per plan by the live
+ * catalog, not here: after sign-in the plugin merges that catalog over this
+ * list. Models outside the Vibe surface (codestral, ministral, pixtral, …)
+ * are absent because the CLI never routes to them and they answer on a
+ * different rate-limit tier — not because of billing: metering follows
+ * `metadata.call_source`, not the model name (measured 2026-12-02 with a
+ * Vibe key: `codestral-2508`, absent from this list, moved `vibe_budget`
+ * and left `api_budget` at 0% when called with the CLI's attribution).
+ *
+ * The output limit is the CLI's own fallback for Mistral-hosted models
+ * (32,768: a known model's max output, else that number), not each model's
+ * published ceiling.
  */
 export const MODELS = {
-  "mistral-vibe-cli-latest": {
-    name: "Mistral Vibe CLI (Medium 3.5)",
-    limit: { context: 262144, output: 32768 },
-    reasoning: true,
-    tool_call: true,
-    modalities: { input: ["text", "image"] },
-    attachment: true,
-  },
-  "mistral-vibe-cli-with-tools": {
-    name: "Mistral Vibe CLI with Tools (Medium 3.5)",
-    limit: { context: 262144, output: 32768 },
-    reasoning: true,
-    tool_call: true,
-  },
-  "mistral-vibe-cli-fast": {
-    name: "Mistral Vibe CLI Fast",
-    limit: { context: 262144, output: 32768 },
-    tool_call: true,
-  },
-  "mistral-medium-latest": {
-    name: "Mistral Medium 3.5",
-    limit: { context: 262144, output: 32768 },
-    reasoning: true,
-    tool_call: true,
-    modalities: { input: ["text", "image"] },
-    attachment: true,
-  },
   "mistral-large-4-0": {
     name: "Mistral Large 4",
     limit: { context: 1048576, output: 32768 },
@@ -631,6 +664,34 @@ export const MODELS = {
     tool_call: true,
     modalities: { input: ["text", "image"] },
     attachment: true,
+  },
+  // Two previews on the Vibe surface for every key (live catalog,
+  // 2026-12-18; both answered 200 with either key). Reasoning they cannot
+  // turn off, efforts low / high / max.
+  "mistral-5-0-flash": {
+    name: "Mistral 5 Flash (Preview)",
+    limit: { context: 1048576, output: 32768 },
+    reasoning: true,
+    tool_call: true,
+    modalities: { input: ["text", "image"] },
+    attachment: true,
+  },
+  "mistral-5-0-nano": {
+    name: "Mistral 5 Nano (Preview)",
+    limit: { context: 1048576, output: 32768 },
+    reasoning: true,
+    tool_call: true,
+    modalities: { input: ["text", "image"] },
+    attachment: true,
+  },
+  "zai-glm-5-4": {
+    // docs.mistral.ai/models/zai-glm-5-4: GA since 2026-12-02, 1M window,
+    // text input only (the harness's row for it says the same). Not on the
+    // Vibe surface on 2026-12-18: only an API key's /v1/models listed it.
+    name: "GLM 5.4 (Mistral Hosted)",
+    limit: { context: 1048576, output: 32768 },
+    reasoning: true,
+    tool_call: true,
   },
   "zai-glm-5-3": {
     name: "GLM 5.3 (Mistral Hosted)",
@@ -661,6 +722,33 @@ export const MODELS = {
     tool_call: true,
     modalities: { input: ["text", "image"] },
     attachment: true,
+  },
+  "mistral-medium-latest": {
+    name: "Mistral Medium 3.5",
+    limit: { context: 262144, output: 32768 },
+    reasoning: true,
+    tool_call: true,
+    modalities: { input: ["text", "image"] },
+    attachment: true,
+  },
+  "mistral-vibe-cli-latest": {
+    name: "Mistral Vibe CLI (plan default)",
+    limit: { context: 262144, output: 32768 },
+    reasoning: true,
+    tool_call: true,
+    modalities: { input: ["text", "image"] },
+    attachment: true,
+  },
+  "mistral-vibe-cli-with-tools": {
+    name: "Mistral Vibe CLI with Tools",
+    limit: { context: 262144, output: 32768 },
+    reasoning: true,
+    tool_call: true,
+  },
+  "mistral-vibe-cli-fast": {
+    name: "Mistral Vibe CLI Fast",
+    limit: { context: 262144, output: 32768 },
+    tool_call: true,
   },
 };
 
@@ -743,10 +831,58 @@ export function openAIModelsFromUpstream(data, baseModels) {
 }
 
 /**
+ * Whether a Vibe-surface catalog entry is one a session may run.
+ *
+ * The catalog (`GET /v1/model-catalog?surface=vibe-code`) is read per key
+ * and lists what that plan may use beside the models locked behind a higher
+ * plan (3.2.4 shows those under "Upgrade to use"). The CLI's catalog layer
+ * (vibe/core/config/layers/model_catalog.py) drops an entry carrying a
+ * requirement, one served by a provider other than "mistral", and one without
+ * function calling (its agent loop needs tool calls), and `runnable_models()`
+ * leaves the locked ones out of what it picks on its own. Picking any of them
+ * here could only fail the request, so they are left out for the same reasons.
+ *
+ * A capability the entry does not state counts as absent, as it does for the
+ * CLI: its `ModelCatalogCapabilities` defaults every flag to false and the
+ * drop reads `if not entry.capabilities.function_calling`. So an entry with
+ * no `capabilities` block, or with one that omits `function_calling`, is not
+ * runnable ("Server-side every field is present" — the live endpoint always
+ * sends the block).
+ *
+ * One check goes beyond the CLI: an entry that says `completion_chat: false`
+ * is dropped too, even with function calling. The CLI defines that flag but
+ * never reads it in the catalog layer; here a router could pick the entry and
+ * fail the request, so an explicit "no chat" is taken at its word.
+ */
+export function runnableCatalogEntry(entry) {
+  if (!entry || typeof entry !== "object") return false;
+  // the one requirement the CLI knows: {"kind": "higher_plan"}
+  if (entry.requires != null) return false;
+  if (entry.provider != null && entry.provider !== "mistral") return false;
+  const caps = entry.capabilities;
+  if (caps?.completion_chat === false) return false;
+  return caps?.function_calling === true;
+}
+
+/** The wire name of the "off" thinking level in a catalog entry. */
+const WIRE_REASONING_OFF = "none";
+
+/**
  * Build a model list from the Vibe-surface catalog
- * (`GET /v1/model-catalog?surface=vibe-code`). Each entry carries its own
- * aliases, context window and capabilities, and every alias resolves to the
- * same entry on Mistral's side.
+ * (`GET /v1/model-catalog?surface=vibe-code`). Only runnable entries are
+ * kept (see runnableCatalogEntry); each carries its own aliases, context
+ * window and capabilities, and every alias resolves to the same entry on
+ * Mistral's side.
+ *
+ * What the entry states wins over the static catalog in both directions, as
+ * it does for /v1/models: the catalog is the surface the requests go to.
+ * `capabilities.vision` says whether the model takes images, and an entry
+ * that does not state it takes none (the CLI's default). `parameters.reasoning`
+ * lists the reasoning efforts the model takes; a model that lists only
+ * "none" does not reason, and one that lists nothing at all offers no thinking
+ * control either (the CLI maps an empty list to the single level "off"). A
+ * missing or null list states nothing, and the static value stays.
+ * (Function calling is a filter here, not a flag: see runnableCatalogEntry.)
  */
 export function vibeCatalogFromUpstream(data, baseModels) {
   const base = baseModels ?? MODELS;
@@ -754,6 +890,7 @@ export function vibeCatalogFromUpstream(data, baseModels) {
   for (const entry of data?.models ?? []) {
     const id = entry?.id;
     if (typeof id !== "string" || !id) continue;
+    if (!runnableCatalogEntry(entry)) continue;
     const known = base[id];
     const context = Number(entry?.max_context_length) || 131072;
     const model = known
@@ -765,6 +902,19 @@ export function vibeCatalogFromUpstream(data, baseModels) {
         };
     model.name = entry?.label ?? model.name ?? id;
     model.limit = { ...model.limit, context };
+    const caps = entry?.capabilities;
+    if (caps?.vision === true) {
+      model.modalities = { input: ["text", "image"] };
+      model.attachment = true;
+    } else {
+      // stated false, or not stated: the CLI's default is no image input
+      delete model.modalities;
+      delete model.attachment;
+    }
+    const efforts = entry?.parameters?.reasoning;
+    if (Array.isArray(efforts)) {
+      model.reasoning = efforts.some((level) => level !== WIRE_REASONING_OFF);
+    }
     if (Array.isArray(entry?.aliases)) {
       model.aliases = entry.aliases;
     }
@@ -820,21 +970,73 @@ export function mapModel(model, modelMap) {
 export const DEFAULT_CONSOLE_BASE = "https://console.mistral.ai";
 
 /**
+ * Whoami reads to give a key before counting the console as unreachable:
+ * a proxy's first connection is often the slow one.
+ */
+export const PREFLIGHT_ATTEMPTS = 3;
+
+/**
+ * Whether another whoami read is worth making before a live run.
+ *
+ * An answer ends the asking, whatever it says about the key; only a console
+ * that gave none is asked again, up to `attempts` reads in all. Decided on
+ * the read's outcome alone, so it can be checked without a network.
+ *
+ * @param info   what identifyKey returned for the last read; nothing yet
+ *               before the first one
+ * @param reads  how many reads have been made so far (0 before the first)
+ */
+export function askWhoamiAgain(info, reads, attempts = PREFLIGHT_ATTEMPTS) {
+  if (reads >= attempts) return false;
+  // nothing read yet: the first read is always worth making
+  if (info == null) return true;
+  return info.keyType === "unknown" && info.status === undefined;
+}
+
+/** The key kinds this plugin tells apart; anything else reads as "unknown". */
+export const KEY_TYPES = Object.freeze(["vibe", "api", "code"]);
+
+/**
+ * whoami's `plan_type` (the CLI's AccountPlanKind) as this plugin names it.
+ * An explicit switch rather than a lookup object: a plan_type is a remote
+ * string, and `["constructor"]` on a plain object is not a key type.
+ */
+function keyTypeForPlanType(planType) {
+  switch (planType) {
+    case "CHAT":
+      return "vibe";
+    case "API":
+      return "api";
+    case "MISTRAL_CODE":
+      return "code";
+    default:
+      return "unknown";
+  }
+}
+
+/**
  * Identify what kind of key this is.
  *
- * Mistral issues two product areas of key: Vibe keys (created at
- * chat.mistral.ai/code/extensions, plan_type CHAT) and Studio/API keys
- * (plan_type API). Both call the same endpoints and both sit on the same
- * account with its two allowance pools — but their usage is billed to
- * different pools, which is what the routing strategy keys off.
+ * Mistral issues keys for different product areas: Vibe keys (created at
+ * chat.mistral.ai → Code › Extensions › Vibe CLI) and API keys (created in
+ * the Console). Both call the same endpoints and sit on the same account
+ * with its two allowance pools, and — measured 2026-12-18 with one of each —
+ * are billed by the request's attribution, not by their kind (see
+ * VIBE_CALL_SOURCE). The kind still differs in what the key may run: on
+ * 2026-12-18 the Vibe-surface catalog locked `zai-glm-5-3-flash-vibe-free`
+ * behind a higher plan for the API key, and `/v1/models` listed `zai-glm-5-4`
+ * for the API key only.
  *
  * The discriminator is the whoami endpoint the CLI itself uses
- * (vibe/setup/auth/whoami.py): it answers plan_type CHAT for Vibe keys and
- * API for the others.
+ * (vibe/setup/auth/whoami.py): it answers `plan_type` CHAT for a Vibe key,
+ * API for an API key, and MISTRAL_CODE for a key of Mistral Code, the
+ * legacy Enterprise coding-assistant seats, which belong to neither of the
+ * two allowances.
  *
- * @returns {keyType: "vibe"|"api"|"unknown", planType?, planName?, status?}
+ * @returns {keyType: "vibe"|"api"|"code"|"unknown", planType?, planName?, status?}
  *   status carries the HTTP code when whoami answered (401 = bad key);
- *   keyType is "unknown" when whoami could not be reached at all.
+ *   keyType is "unknown" when whoami could not be reached, or answered a
+ *   plan_type this plugin does not know.
  */
 export async function identifyKey(apiKey, opts = {}) {
   const consoleBase = (opts.consoleBase ?? DEFAULT_CONSOLE_BASE).replace(/\/+$/, "");
@@ -857,7 +1059,7 @@ export async function identifyKey(apiKey, opts = {}) {
     const data = await response.json().catch(() => ({}));
     const planType = typeof data?.plan_type === "string" ? data.plan_type : undefined;
     return {
-      keyType: planType === "API" ? "api" : planType ? "vibe" : "unknown",
+      keyType: keyTypeForPlanType(planType),
       planType,
       planName: typeof data?.plan_name === "string" ? data.plan_name : undefined,
     };
@@ -865,16 +1067,6 @@ export async function identifyKey(apiKey, opts = {}) {
     // whoami unreachable: the key may still be fine, the type is just unknown
     return { keyType: "unknown" };
   }
-}
-
-/** The allowance pool a key's own usage is billed to. */
-export function poolForKeyType(keyType) {
-  return keyType === "api" ? "api_budget" : "vibe_budget";
-}
-
-/** The other pool, shown for context but never billed by this key. */
-export function otherPool(pool) {
-  return pool === "api_budget" ? "vibe_budget" : "api_budget";
 }
 
 /* ------------------------------------------------------------------ */
@@ -969,22 +1161,29 @@ export function budgetToWindows(budget, counting = "vibe_budget") {
 }
 
 /**
- * USD per million tokens, from mistral.ai/pricing/api (standard tier).
- * The CLI prices a completion with the same numbers (its CompletionPricing);
- * models the Vibe plan includes without a published rate (Medium 3.5 and its
- * vibe-cli aliases) carry no price, so their cost reads as unknown rather
- * than zero.
+ * USD per million tokens, from docs.mistral.ai/inference/pricing (standard
+ * tier, read 2026-12-17). The CLI prices a completion with the same numbers
+ * (its CompletionPricing). Names without a published rate carry no price, so
+ * their cost reads as unknown rather than zero: Medium 3.5 and its wire-name
+ * aliases (the page lists only "Magistral Medium", at another rate, and
+ * Mistral is retiring the model), and `mistral-vibe-cli-fast` (the CLI's own
+ * config prices it as a small model at 0.1 / 0.3, but nothing published
+ * prices that wire name, and Mistral Small 4 lists at 0.15 / 0.6), and the two
+ * Mistral 5 previews (not on the pricing page on 2026-12-18).
  */
 export const MODEL_PRICES = {
-  "mistral-vibe-cli-latest": null, // Medium 3.5: no published API rate
-  "mistral-vibe-cli-with-tools": null,
-  "mistral-vibe-cli-fast": null,
-  "mistral-medium-latest": null,
   "mistral-large-4-0": { input: 0.7, cachedInput: 0.07, output: 2.1 },
+  "mistral-5-0-flash": null, // Preview: nothing published prices it yet
+  "mistral-5-0-nano": null,
+  "zai-glm-5-4": { input: 1.4, cachedInput: 0.14, output: 4.4 },
   "zai-glm-5-3": { input: 1.4, cachedInput: 0.14, output: 4.4 },
   "zai-glm-5-3-flash": { input: 0.15, cachedInput: 0.03, output: 0.5 },
   "zai-glm-5-3-flash-vibe-free": { input: 0.15, cachedInput: 0.03, output: 0.5 },
   "deepseek-v4-1-flash-1017": { input: 0.3, cachedInput: 0.007, output: 1.2 },
+  "mistral-medium-latest": null, // Medium 3.5: nothing published prices it
+  "mistral-vibe-cli-latest": null, // a wire name: whatever the plan's catalog maps it to
+  "mistral-vibe-cli-with-tools": null,
+  "mistral-vibe-cli-fast": null,
 };
 
 /**

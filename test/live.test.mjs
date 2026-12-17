@@ -7,16 +7,29 @@
  *
  *   MISTRAL_API_KEY=mstrl_... node --test test/live.test.mjs
  *
+ * or, for every key in `.env.local` (git-ignored; see .env.local.example),
+ * one run per key with the output redacted:
+ *
+ *   npm run test:live
+ *
+ * The suite reads the kind of key off whoami and adapts, so this one file
+ * serves a Vibe key and an API key alike: the attribution on the request,
+ * not the kind of key, decides which allowance a completion bills.
+ *
  * They cover the things mocks cannot: the Vibe-surface model names, the
  * billing endpoints, automatic prompt caching, and the plugin's usage hook
  * reading real data.
  *
  * Model availability depends on the key's plan and the caller's region: a
  * paid key reaches the full catalog, a Free-plan key only the *-vibe-free
- * variants, and some hosted models are region-locked. So the chat model is
- * picked at run time from what the key can actually list, and assertions
- * that need a capability the chosen model lacks (a published price, cache
- * reporting) skip with a reason instead of failing.
+ * variants, and some hosted models are region-locked. The CLI has not built
+ * Mistral Medium 3.5 in since 3.2.2 and is phasing it out, though on
+ * 2026-12-18 a Pro Vibe key still got 200 from its wire name. So the chat
+ * model is picked at run time from what the key can actually use, and
+ * assertions that need a capability the chosen model lacks (a published
+ * price, cache reporting) skip with a reason instead of failing. The two
+ * pool tests wait for the charge to land before judging it: stillness
+ * alone cannot tell a charge that has not landed yet from one that has.
  */
 
 import assert from "node:assert/strict";
@@ -29,7 +42,6 @@ import {
   fetchBilling,
   identifyKey,
   MODEL_PRICES,
-  poolForKeyType,
   sanitizeHeaders,
   UPSTREAM_BASE,
 } from "../src/core.mjs";
@@ -37,13 +49,19 @@ import { splitDeltaContent } from "../src/anthropic.mjs";
 
 const API_KEY = process.env.MISTRAL_API_KEY || process.env.VIBE_API_KEY;
 const BASE = (process.env.MISTRAL_UPSTREAM_BASE ?? UPSTREAM_BASE).replace(/\/+$/, "");
-/** Models the regression prefers, most widely available first. */
+/**
+ * Models the regression prefers: the CLI's built-in default first (Mistral
+ * Large 4, vibe_schema.py DEFAULT_ACTIVE_MODEL_CONFIG in 3.1.5 and 3.2.4
+ * alike), then the hosted lineup, the Free-plan variant last. The old default
+ * wire name `mistral-vibe-cli-latest` is not among them: it names Mistral
+ * Medium 3.5, which the CLI is phasing out — fine to call while a plan still
+ * runs it, not a model to lean the regression on.
+ */
 const MODEL_PREFERENCE = [
-  "zai-glm-5-3-flash-vibe-free", // Free-plan Vibe keys: the only GLM Flash they may use
-  "zai-glm-5-3-flash",
-  "deepseek-v4-1-flash-1017",
   "mistral-large-4-0",
-  "mistral-vibe-cli-latest", // the CLI default wire name; every key reaches it
+  "deepseek-v4-1-flash-1017",
+  "zai-glm-5-3-flash",
+  "zai-glm-5-3-flash-vibe-free", // Free-plan Vibe keys: the only GLM Flash they may use
 ];
 const live = { skip: !API_KEY };
 
@@ -94,7 +112,8 @@ async function ensureSetup() {
       break;
     }
   }
-  model = model ?? MODEL_PREFERENCE[MODEL_PREFERENCE.length - 1];
+  // Nothing answered: the first preference is reported, the CLI's default.
+  model = model ?? MODEL_PREFERENCE[0];
 
   setupCache = {
     liveIds,
@@ -133,23 +152,45 @@ function completionText(message) {
 test("models endpoint answers with the key", live, async () => {
   const { liveIds } = await ensureSetup();
   assert.ok(liveIds.length > 0, `model list present (${liveIds.length} ids)`);
-  // the CLI's own default wire name must be there: it is what the proxy
-  // forwards by default, and it is the one model every key can reach
+  // The CLI's built-in default is listed for the key — or, on a plan that
+  // lists the retired Medium 3.5's wire name in its place, that name.
+  const cliDefault = ["mistral-large-4-0", "mistral-vibe-cli-latest"].filter((id) =>
+    liveIds.includes(id)
+  );
   assert.ok(
-    liveIds.includes("mistral-vibe-cli-latest"),
-    `mistral-vibe-cli-latest is available to this key (saw: ${liveIds.slice(0, 12).join(", ")}…)`
+    cliDefault.length > 0,
+    `the CLI's default model is available to this key (saw: ${liveIds.slice(0, 12).join(", ")}…)`
   );
 });
-test("Vibe-surface model names route on the Vibe surface", live, async () => {
-  for (const model of ["mistral-vibe-cli-latest", "mistral-vibe-cli-fast"]) {
-    const { status, json } = await chat({
-      model,
-      messages: [{ role: "user", content: "Reply with exactly: OK" }],
-      max_tokens: 16,
-    });
-    assert.equal(status, 200, `${model} answered 200`);
-    assert.ok(completionText(json?.choices?.[0]?.message), `${model} returned content`);
+test("Vibe-surface model names route on the Vibe surface", live, async (t) => {
+  // `mistral-vibe-cli-fast` is the utility model the CLI sends for titles,
+  // narration and availability probes, in 3.2.4 as in 3.1.5: it must answer.
+  const fast = await chat({
+    model: "mistral-vibe-cli-fast",
+    messages: [{ role: "user", content: "Reply with exactly: OK" }],
+    max_tokens: 16,
+  });
+  assert.equal(fast.status, 200, `mistral-vibe-cli-fast answered 200`);
+  assert.ok(completionText(fast.json?.choices?.[0]?.message), "mistral-vibe-cli-fast returned content");
+
+  // `mistral-vibe-cli-latest` names Mistral Medium 3.5, which the CLI is
+  // phasing out (no longer built in since 3.2.2). On 2026-12-18 a Pro Vibe
+  // key still got 200 from the wire name; on a plan that no longer runs the
+  // model the request is refused, and the wire name proves nothing either
+  // way there: skip, with the answer.
+  const latest = await chat({
+    model: "mistral-vibe-cli-latest",
+    messages: [{ role: "user", content: "Reply with exactly: OK" }],
+    max_tokens: 16,
+  });
+  if (latest.status === 403 || latest.status === 404) {
+    t.skip(
+      `this key's plan does not run mistral-vibe-cli-latest (${latest.status}: ${JSON.stringify(latest.json).slice(0, 200)})`
+    );
+    return;
   }
+  assert.equal(latest.status, 200, "mistral-vibe-cli-latest answered 200");
+  assert.ok(completionText(latest.json?.choices?.[0]?.message), "mistral-vibe-cli-latest returned content");
 });
 
 test("a chat completion reports full usage details", live, async () => {
@@ -331,7 +372,7 @@ test("the Vibe CLI fingerprint is what we send", live, async () => {
   assert.equal(jsonHeaders.get("accept"), "application/json");
 });
 
-/**usage_percentage of both pools, or null when /budget is unreadable. */
+/** usage_percentage of both pools, or null when /budget is unreadable. */
 async function readPools() {
   const { budget } = await fetchBilling(API_KEY, { upstreamBase: BASE });
   if (!budget?.vibe_budget || !budget?.api_budget) return null;
@@ -341,58 +382,132 @@ async function readPools() {
   };
 }
 
-test("a completion through the plugin is billed to the key's own allowance pool", live, async (t) => {
-  // The bug this guards: Mistral bills a completion to the Vibe allowance
-  // only when the request carries the CLI's attribution (metadata.call_source);
-  // the same Vibe key without it is billed to the API allowance. Measured,
-  // not assumed: read both pools, complete once through the plugin's loader
-  // fetch, read them again, and see which one moved.
+const samePools = (a, b) =>
+  Boolean(a && b) && a.vibe_budget === b.vibe_budget && a.api_budget === b.api_budget;
+
+/**
+ * Reads both pools until two reads 3s apart agree, and returns that read.
+ * Billing lags a response by a few seconds, so a reading taken sooner can
+ * still be moving under requests that are already over — and the tests
+ * before the pool ones send plenty. (Measured 2026-12-18: a charge landed
+ * within about 8s.) A read that fails is not a sign of stillness: the last
+ * good reading is what the next one is compared with, and a first read that
+ * fails is retried rather than taken for an unreadable budget.
+ */
+async function settledPools() {
+  let last = null;
+  let calm = 0;
+  for (let i = 0; i < 30 && calm < 2; i += 1) {
+    if (i > 0) await new Promise((resolve) => setTimeout(resolve, 3000));
+    const now = await readPools();
+    if (!now) continue;
+    calm = samePools(now, last) ? calm + 1 : 0;
+    last = now;
+  }
+  return last;
+}
+
+/**
+ * Returns the pool readings once the charge of a request already sent has
+ * landed and both pools are still again.
+ *
+ * Stillness alone cannot tell a charge that has not landed from one that
+ * has: right after the probe both pools still read the baseline. So the
+ * reading must also have moved, on the pool the request is expected to
+ * bill. Returns null when the budget stays unreadable or the pool never
+ * moves within the wait.
+ */
+async function chargedPools(before, pool) {
+  let last = before;
+  let calm = 0;
+  for (let i = 0; i < 40 && calm < 2; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    const now = await readPools();
+    if (!now) continue;
+    calm = samePools(now, last) ? calm + 1 : 0;
+    last = now;
+    if (calm >= 2 && !(last[pool] > before[pool])) calm = 0;
+  }
+  return last[pool] > before[pool] ? last : null;
+}
+
+/** A cold prompt: a per-run nonce keeps its cost off any earlier reading. */
+function probeBody(model) {
+  const nonce = Math.random().toString(36).slice(2);
+  return {
+    model,
+    messages: [{ role: "user", content: `Pool probe ${nonce}: reply with just: OK` }],
+    max_tokens: 8,
+  };
+}
+
+/** The pool tests start from still pools, or skip saying why. */
+async function stillPoolsOrSkip(t) {
+  const before = await settledPools();
+  if (!before) t.skip("budget endpoint not readable with this key (no usage permission)");
+  return before;
+}
+
+test("a completion through the plugin is billed to the Vibe allowance, whatever kind of key", live, async (t) => {
+  // The attribution is what bills the Vibe allowance, and the plugin puts it
+  // on every completion. Measured, not assumed: read both pools once they
+  // are still, complete once through the plugin's loader fetch, read them
+  // again until they are still, and see which one moved. Measured on
+  // 2026-12-18 with a Vibe key and with an API key of one account: both
+  // moved vibe_budget and left api_budget alone. (That an API key always
+  // bills the API pool was this suite's belief until then; it rested on a
+  // run made before the attribution was known.)
   const info = await identifyKey(API_KEY, {});
   if (info.keyType !== "vibe" && info.keyType !== "api") {
     t.skip(`whoami did not type the key (${JSON.stringify(info)}); pool unknown`);
     return;
   }
-  const before = await readPools();
-  if (!before) {
-    t.skip("budget endpoint not readable with this key (no usage permission)");
-    return;
-  }
+  // The model is chosen before the baseline is read: a filtered run (one
+  // test only) has not filled the cache yet, and ensureSetup's probes are
+  // plain unattributed requests that bill the API pool — read before them,
+  // the baseline would be too low for the "must not move" check below.
   const { model } = await ensureSetup();
+  const before = await stillPoolsOrSkip(t);
+  if (!before) return;
 
   const plugin = (await import("../index.mjs")).default;
   const hooks = await plugin.server({ client: {} }, { upstreamBase: BASE });
   const loaded = await hooks.auth.loader(async () => ({ type: "api", key: API_KEY }));
-  // A per-run nonce keeps the prompt cold, so the whole cost lands after
-  // `before` was read.
-  const nonce = Math.random().toString(36).slice(2);
   const response = await loaded.fetch(`${BASE}/chat/completions`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      model,
-      messages: [{ role: "user", content: `Pool probe ${nonce}: reply with just: OK` }],
-      max_tokens: 16,
-    }),
+    body: JSON.stringify(probeBody(model)),
   });
   const text = await response.text();
   assert.equal(response.status, 200, `${model} answered 200 (${text.slice(0, 300)})`);
 
-  // Billing lags the response by a few seconds.
-  let after = before;
-  for (let i = 0; i < 20; i += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 3000));
-    after = (await readPools()) ?? after;
-    if (after.vibe_budget !== before.vibe_budget || after.api_budget !== before.api_budget) break;
-  }
-  const own = poolForKeyType(info.keyType);
-  const other = own === "vibe_budget" ? "api_budget" : "vibe_budget";
-  assert.ok(
-    after[own] > before[own],
-    `${own} moved for a ${info.keyType} key (${before[own]} -> ${after[own]})`
-  );
+  const after = await chargedPools(before, "vibe_budget");
+  assert.ok(after, `vibe_budget moved for a ${info.keyType} key (still ${before.vibe_budget})`);
   assert.equal(
-    after[other],
-    before[other],
-    `${other} must not move for a ${info.keyType} key (${before[other]} -> ${after[other]})`
+    after.api_budget,
+    before.api_budget,
+    `api_budget must not move for a ${info.keyType} key (${before.api_budget} -> ${after.api_budget})`
+  );
+});
+
+test("a completion without the attribution is billed to the API allowance, whatever kind of key", live, async (t) => {
+  // The same key and the CLI's User-Agent, but no metadata: the API
+  // allowance. That is what any third-party tool gets, and where Mistral's
+  // 2026-12-01 rule points usage from non-Mistral products. Measured on
+  // 2026-12-18 with a Vibe key and with an API key of one account.
+  // The model is chosen before the baseline, as in the test above.
+  const { model } = await ensureSetup();
+  const before = await stillPoolsOrSkip(t);
+  if (!before) return;
+
+  const reply = await chat(probeBody(model));
+  assert.equal(reply.status, 200, `${model} answered 200 (${JSON.stringify(reply.json).slice(0, 300)})`);
+
+  const after = await chargedPools(before, "api_budget");
+  assert.ok(after, `api_budget moved (still ${before.api_budget})`);
+  assert.equal(
+    after.vibe_budget,
+    before.vibe_budget,
+    `vibe_budget must not move (${before.vibe_budget} -> ${after.vibe_budget})`
   );
 });

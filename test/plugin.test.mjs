@@ -287,6 +287,26 @@ test("authorize labels an API key differently", async () => {
   }
 });
 
+test("authorize labels a Mistral Code key as neither allowance", async () => {
+  // whoami's third plan_type: keys of Mistral Code, the legacy Enterprise
+  // coding-assistant seats. Not a Vibe key, so it must not be labelled one.
+  const mock = await startAccountMock({ planType: "MISTRAL_CODE", planName: "E" });
+
+  try {
+    const hooks = await plugin.server({ client: mockClient }, {
+      consoleBase: `http://127.0.0.1:${mock.port}`,
+    });
+    const result = await hooks.auth.methods[0].authorize({ apiKey: "codekey" });
+    assert.equal(result.type, "success");
+    assert.equal(result.accountId, "code · …ekey");
+    assert.equal(result.metadata.keyType, "code");
+    assert.equal(result.metadata.planType, "MISTRAL_CODE");
+    assert.equal(result.metadata.planName, "E");
+  } finally {
+    mock.server.close();
+  }
+});
+
 test("authorize refuses a key Mistral rejects", async () => {
   const refused = http.createServer((req, res) => {
     req.resume();
@@ -378,6 +398,34 @@ test("an account that predates key typing is recognised and written back", async
     const whoamiCalls = mock.seen.filter((r) => r.url === "/api/vibe/whoami").length;
     assert.equal(whoamiCalls, 1, "whoami is asked once per key, not once per read");
     assert.ok(mock.seen.length >= seenBefore);
+  } finally {
+    mock.server.close();
+  }
+});
+
+test("a typed Mistral Code account is final: whoami is not asked again", async () => {
+  const mock = await startAccountMock({ planType: "MISTRAL_CODE" });
+
+  try {
+    const client = recordingClient({
+      type: "api",
+      key: "codekey",
+      metadata: { keyType: "code" },
+    });
+    const hooks = await plugin.server({ client }, {
+      upstreamBase: `http://127.0.0.1:${mock.port}/v1`,
+      consoleBase: `http://127.0.0.1:${mock.port}`,
+    });
+    const usage = await hooks.auth.usage(async () => client.stored);
+    assert.equal(usage.plan, "INDIVIDUAL · code key");
+    assert.equal(client.sets.length, 0, "a stored type needs no write-back");
+    assert.equal(
+      mock.seen.filter((r) => r.url === "/api/vibe/whoami").length,
+      0,
+      "whoami is not asked again"
+    );
+    // counted like an untyped key, on the Vibe pool, so the account still serves
+    assert.equal(usage.windows[0].aside, false);
   } finally {
     mock.server.close();
   }
@@ -483,9 +531,15 @@ test("usage hook stays empty without a usageUrl", async () => {
 
 /**
  * A mock serving whoami (console) and the billing endpoints (api), with the
- * whoami plan_type and the budget shape configurable.
+ * whoami plan_type, the budget shape and the size of the Vibe allowance
+ * configurable.
  */
-function startAccountMock({ planType = "CHAT", budget = true } = {}) {
+function startAccountMock({
+  planType = "CHAT",
+  planName = "INDIVIDUAL",
+  budget = true,
+  vibeBudget = 300,
+} = {}) {
   const seen = [];
   const server = http.createServer((req, res) => {
     const chunks = [];
@@ -494,7 +548,7 @@ function startAccountMock({ planType = "CHAT", budget = true } = {}) {
       seen.push({ url: req.url, headers: req.headers });
       if (req.url === "/api/vibe/whoami") {
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ plan_type: planType, plan_name: "INDIVIDUAL" }));
+        res.end(JSON.stringify({ plan_type: planType, plan_name: planName }));
         return;
       }
       if (req.url === "/v1/billing/subscription") {
@@ -509,7 +563,7 @@ function startAccountMock({ planType = "CHAT", budget = true } = {}) {
           JSON.stringify({
             vibe_budget: {
               usage_percentage: 13.92,
-              initial_budget: 300,
+              initial_budget: vibeBudget,
               currency: "USD",
               reset_at: RESET_AT,
               payg_enabled: false,
@@ -612,7 +666,9 @@ test("keyPreference=vibe counts the Vibe pool on a Vibe key and stands an API ke
     // Full standby: nothing counts, so routing keeps to the Vibe key while
     // it has room — a counting 0.9% window would otherwise pull traffic to
     // this key. Both pools still show on the card, and the key is still
-    // there for failover once the Vibe pool is spent.
+    // there for failover when the Vibe key itself cannot serve (refused,
+    // rate-limited) — though not to draw on another allowance: what it
+    // forwards carries the attribution too (see the api-preference test).
     assert.equal(vibe2.aside, true, "a standby Vibe key shows the Vibe pool aside");
     assert.equal(api2.aside, true, "a standby API key counts nothing");
   } finally {
@@ -620,7 +676,7 @@ test("keyPreference=vibe counts the Vibe pool on a Vibe key and stands an API ke
   }
 });
 
-test("keyPreference=api stands a Vibe key by and prefers the API key", async () => {
+test("keyPreference=api stands a Vibe key by and seats the API key, which still counts the Vibe pool", async () => {
   const mock = await startAccountMock({ planType: "CHAT" });
 
   try {
@@ -642,14 +698,42 @@ test("keyPreference=api stands a Vibe key by and prefers the API key", async () 
       key: "k",
       metadata: { keyType: "api" },
     }));
-    const [, api] = apiKey.windows;
-    assert.equal(api.aside, false, "the API pool counts on an API key");
+    // Measured 2026-12-18: a completion carrying the attribution bills the
+    // Vibe allowance with an API key as with a Vibe key. The kind of key
+    // seats; the pool a serving account counts is the one its requests draw.
+    const [vibe2, api2] = apiKey.windows;
+    assert.equal(vibe2.aside, false, "a serving API key counts the Vibe pool");
+    assert.equal(api2.aside, true, "the API pool only displays");
   } finally {
     mock.server.close();
   }
 });
 
-test("keyPreference=quota lets every key's own pool count", async () => {
+test("an account with no Vibe allowance counts the API pool instead", async () => {
+  // The pool a serving account counts is the one its attributed requests
+  // draw: the Vibe pool where the account has one. An account without a Vibe
+  // allowance has nowhere else to bill to, so its API pool counts.
+  const mock = await startAccountMock({ planType: "API", vibeBudget: 0 });
+
+  try {
+    const hooks = await plugin.server({ client: mockClient }, {
+      upstreamBase: `http://127.0.0.1:${mock.port}/v1`,
+      consoleBase: `http://127.0.0.1:${mock.port}`,
+    });
+    const usage = await hooks.auth.usage(async () => ({
+      type: "api",
+      key: "k",
+      metadata: { keyType: "vibe" },
+    }));
+    const [vibe, api] = usage.windows;
+    assert.equal(vibe.aside, true, "an empty Vibe pool only displays");
+    assert.equal(api.aside, false, "the API pool counts");
+  } finally {
+    mock.server.close();
+  }
+});
+
+test("keyPreference=quota seats both kinds, each counting the pool its requests draw", async () => {
   const mock = await startAccountMock({ planType: "CHAT" });
 
   try {
@@ -665,8 +749,10 @@ test("keyPreference=quota lets every key's own pool count", async () => {
         metadata: { keyType },
       }));
       const [vibe, api] = usage.windows;
+      // Both kinds serve, and both draw the Vibe pool: what the plugin
+      // forwards always carries the attribution.
       assert.equal(vibe.aside, false, `${keyType} key: the Vibe pool counts`);
-      assert.equal(api.aside, false, `${keyType} key: the API pool counts`);
+      assert.equal(api.aside, true, `${keyType} key: the API pool only displays`);
     }
   } finally {
     mock.server.close();
@@ -761,6 +847,7 @@ test("provider.models combines the Vibe catalog with other upstream chat models"
                 label: "Mistral Medium 3.5",
                 aliases: ["mistral-vibe-cli-latest"],
                 max_context_length: 262144,
+                capabilities: { completion_chat: true, function_calling: true, vision: true },
               },
             ],
           })
@@ -824,6 +911,7 @@ test("provider.models keeps the Vibe catalog when /v1/models fails", async () =>
                 label: "Mistral Medium 3.5",
                 aliases: ["mistral-vibe-cli-latest"],
                 max_context_length: 262144,
+                capabilities: { completion_chat: true, function_calling: true, vision: true },
               },
             ],
           })
