@@ -24,7 +24,7 @@
   "scripts": {
     "start": "node src/server.mjs",
     "test": "node --test",
-    "test:live": "node --test test/live.test.mjs"
+    "test:live": "node scripts/live.mjs"
   },
   "files": [
     "index.mjs",
