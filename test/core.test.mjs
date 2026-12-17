@@ -274,12 +274,119 @@ test("vibeCatalogFromUpstream reads the Vibe-surface catalog", async () => {
   assert.equal(merged["brand-new"].limit.context, 999999);
 });
 
+test("vibeCatalogFromUpstream keeps only what the plan may run", async () => {
+  // The catalog is read per key: beside the models the plan includes, it
+  // lists the ones locked behind a higher plan (3.2.4 shows those as
+  // "Upgrade to use"). The CLI's catalog layer leaves a locked entry, an
+  // unknown requirement, another provider's model and a model without tool
+  // calling out of what it runs; so does the proxy, because a router picking
+  // one of them could only fail the request.
+  const { vibeCatalogFromUpstream } = await import("../src/core.mjs");
+  const merged = vibeCatalogFromUpstream({
+    models: [
+      { id: "mistral-large-4-0", label: "Mistral Large 4", max_context_length: 1048576 },
+      { id: "zai-glm-5-3-flash-vibe-free", label: "GLM 5.3 Flash (Vibe Free)", max_context_length: 262144 },
+      // locked behind a higher plan
+      {
+        id: "zai-glm-5-4",
+        label: "GLM 5.4",
+        max_context_length: 1048576,
+        requires: { kind: "higher_plan" },
+      },
+      // a requirement this client does not know
+      { id: "mystery", label: "Mystery", requires: { kind: "something_new" } },
+      // served by another provider through the same catalog
+      { id: "claude-opus-5-5", label: "Claude Opus 5.5", provider: "anthropic" },
+      // no tool calls: an agent loop cannot use it
+      { id: "no-tools", label: "No Tools", capabilities: { function_calling: false } },
+      { id: "not-chat", label: "Not Chat", capabilities: { completion_chat: false } },
+    ],
+  });
+  assert.deepEqual(Object.keys(merged).sort(), [
+    "mistral-large-4-0",
+    "zai-glm-5-3-flash-vibe-free",
+  ]);
+});
+
+test("vibeCatalogFromUpstream lets the entry's capabilities win, both ways", async () => {
+  // As with /v1/models: the catalog is the surface the requests go to, so
+  // where an entry states a capability it overrides the static table — also
+  // when that removes something the table claimed.
+  const { vibeCatalogFromUpstream } = await import("../src/core.mjs");
+  const merged = vibeCatalogFromUpstream({
+    models: [
+      {
+        // static: text only
+        id: "zai-glm-5-4",
+        label: "GLM 5.4",
+        max_context_length: 1048576,
+        capabilities: { completion_chat: true, function_calling: true, vision: true },
+        parameters: { reasoning: ["low", "high", "max"] },
+      },
+      {
+        // static: vision, reasoning, tools. It keeps tool calling (an entry
+        // without it is dropped outright, see the test above); the catalog
+        // says no vision and no reasoning effort but off.
+        id: "deepseek-v4-1-flash-1017",
+        label: "DeepSeek V4.1 Flash 1017",
+        max_context_length: 1048576,
+        capabilities: { completion_chat: true, function_calling: true, vision: false },
+        parameters: { reasoning: ["none"] },
+      },
+      {
+        // an empty effort list states nothing: the static value stays
+        id: "zai-glm-5-3",
+        label: "GLM 5.3",
+        parameters: { reasoning: [] },
+      },
+    ],
+  });
+  const glm = merged["zai-glm-5-4"];
+  assert.deepEqual(glm.modalities, { input: ["text", "image"] }, "vision:true adds what the table lacks");
+  assert.equal(glm.attachment, true);
+  assert.equal(glm.reasoning, true);
+
+  const deepseek = merged["deepseek-v4-1-flash-1017"];
+  assert.equal(deepseek.tool_call, true);
+  assert.equal(deepseek.modalities, undefined, "vision:false drops the static modalities");
+  assert.equal(deepseek.attachment, undefined);
+  assert.equal(deepseek.reasoning, false, "only the off level listed: no reasoning");
+  assert.equal(merged["zai-glm-5-3"].reasoning, true, "no efforts listed: the static value stays");
+  assert.deepEqual(
+    MODELS["deepseek-v4-1-flash-1017"].modalities,
+    { input: ["text", "image"] },
+    "the static catalog is not mutated"
+  );
+  assert.equal(MODELS["zai-glm-5-4"].modalities, undefined);
+});
+
 test("the catalog ships the Vibe CLI wire names", () => {
-  // The harness's LocalModelRoute default; usage is attributed per model.
+  // The harness's LocalModelRoute default and the utility routes; usage is
+  // attributed per model.
   assert.ok(MODELS["mistral-vibe-cli-latest"]);
   assert.ok(MODELS["mistral-vibe-cli-with-tools"]);
   assert.ok(MODELS["mistral-vibe-cli-fast"]);
+});
+
+test("the catalog leads with the CLI's default and carries the hosted lineup", () => {
+  // 3.2.2: Mistral Medium 3.5 is no longer built in and Mistral refuses it
+  // to Vibe keys on Free and Pro; the CLI's built-in default is Large 4.
+  assert.equal(Object.keys(MODELS)[0], "mistral-large-4-0");
   assert.equal(MODELS["mistral-large-4-0"].limit.context, 1048576);
+  // GLM 5.4: on Mistral's API since 2026-12-02 (docs.mistral.ai), a 1M
+  // window, text only, priced like GLM 5.3
+  const glm54 = MODELS["zai-glm-5-4"];
+  assert.equal(glm54.limit.context, 1048576);
+  assert.equal(glm54.modalities, undefined, "text only: no image input");
+  assert.equal(glm54.reasoning, true);
+  assert.equal(glm54.tool_call, true);
+  // Two previews on the Vibe surface for every key on 2026-12-18, answering
+  // with either kind of key; reasoning they cannot turn off
+  for (const id of ["mistral-5-0-flash", "mistral-5-0-nano"]) {
+    assert.equal(MODELS[id].limit.context, 1048576, `${id}: a 1M window`);
+    assert.equal(MODELS[id].reasoning, true);
+    assert.deepEqual(MODELS[id].modalities, { input: ["text", "image"] });
+  }
 });
 
 test("loadConfig reads env with sane defaults", () => {
@@ -333,6 +440,16 @@ test("the default User-Agent is the Vibe CLI's own, not the SDK's", () => {
   assert.equal(ua, `mistral-client-python/Mistral-Vibe/${VIBE_CLI_VERSION}`);
   assert.notEqual(ua, VIBE_SDK_USER_AGENT);
   assert.match(VIBE_SDK_USER_AGENT, /^speakeasy-sdk\/python /);
+});
+
+test("the fingerprint follows the newest Vibe CLI", () => {
+  // Pinned on purpose: mistral-vibe 3.2.4 (PyPI, 2026-12-15) is the newest
+  // release at the time of writing. Diff its wheel against the previous one
+  // before bumping (README, upgrade notes): 3.1.5 -> 3.2.4 moved only the
+  // version on the wire, and the SDK the CLI pins did not change.
+  assert.equal(VIBE_CLI_VERSION, "3.2.4");
+  assert.equal(ua, "mistral-client-python/Mistral-Vibe/3.2.4");
+  assert.match(VIBE_SDK_USER_AGENT, / 3\.5\.0 /);
 });
 
 test("sanitizeHeaders advertises what the CLI's httpx2 client does, and carries x-affinity", () => {
@@ -465,13 +582,13 @@ test("vibeAttribution is TelemetryRequestMetadata in its serialisation order", (
   ]);
   assert.deepEqual(attribution, {
     agent_entrypoint: "cli",
-    agent_version: "3.1.5",
+    agent_version: "3.2.4",
     client_name: "vibe",
-    client_version: "3.1.5",
+    client_version: "3.2.4",
     os: "darwin",
     arch: "arm64",
     os_version: "27.2.1",
-    version: "3.1.5",
+    version: "3.2.4",
     terminal_emulator: "unknown",
     session_id: "s-1",
     user_plan: "Pro",
@@ -764,6 +881,12 @@ test("identifyKey reads the plan_type the whoami endpoint reports", async () => 
   for (const [planType, want] of [
     ["CHAT", "vibe"],
     ["API", "api"],
+    // legacy Mistral Code seats: a key of neither allowance
+    ["MISTRAL_CODE", "code"],
+    // a plan_type this plugin does not know is not guessed at (and a lookup
+    // must not turn a key like "constructor" into a function)
+    ["SOMETHING_NEW", "unknown"],
+    ["constructor", "unknown"],
   ]) {
     const upstream = http.createServer((req, res) => {
       req.resume();

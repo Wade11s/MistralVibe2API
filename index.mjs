@@ -9,11 +9,13 @@
  * body — which is what bills the Vibe allowance rather than the API one —
  * and with every header that could name the calling harness stripped.
  *
- * Every account's key is typed — Vibe key or API key — at login and, for
- * accounts that predate the typing, on first use: the type is written back
- * to the account so it costs one whoami call per key, not one per read. The
- * usage hook then reports the allowance pool that key's usage is actually
- * billed to, which is what the routing preference keys off.
+ * Every account's key is typed — Vibe key, API key, or Mistral Code key —
+ * at login and, for accounts that predate the typing, on first use: the type
+ * is written back to the account so it costs one whoami call per key, not one
+ * per read. The usage hook then reports the allowance pool that requests
+ * through this plugin are billed to — the Vibe pool, whatever kind of key:
+ * the attribution the loader puts on every completion is what bills it — and
+ * the key's kind only decides who serves (see countingPool).
  *
  * Add it with:
  *   magpie plugin add /path/to/MistralVibe2API
@@ -28,6 +30,7 @@ import {
   fetchBilling,
   identifyKey,
   isStreamBody,
+  KEY_TYPES,
   loadConfig,
   MODELS,
   openAIModelsFromUpstream,
@@ -87,10 +90,10 @@ const MistralVibePlugin = async (input, options = {}) => {
   async function keyTypeOf(getAuth) {
     const auth = await getAuth();
     const stored = auth?.metadata?.keyType;
-    if (stored === "vibe" || stored === "api") return stored;
+    if (KEY_TYPES.includes(stored)) return stored;
 
     const info = await identifyKey(auth?.key, opts);
-    if (info.keyType !== "vibe" && info.keyType !== "api") return info.keyType;
+    if (!KEY_TYPES.includes(info.keyType)) return info.keyType;
 
     if (client?.auth?.set && auth) {
       try {
@@ -146,23 +149,26 @@ const MistralVibePlugin = async (input, options = {}) => {
       methods: [
         {
           type: "api",
-          label: "Mistral API key",
+          label: "Mistral Vibe key or API key",
           placeholder: "mstrl_…",
           prompts: [
             {
               type: "password",
               key: "apiKey",
-              message: "Mistral API key",
-              placeholder: "mstrl_…（Vibe key 或 API key 均可，登录时会标明类型）",
+              // A Vibe key (chat.mistral.ai → Code › Extensions › Vibe CLI) is
+              // the one that bills the Vibe allowance; an API key signs in
+              // just as well but bills the API allowance (see README)
+              message: "Mistral key: a Vibe key (recommended) or an API key",
+              placeholder: "mstrl_…（推荐 Vibe key；API key 也可登录，但用量记 API 额度）",
               validate: (value) =>
                 String(value ?? "").trim() ? undefined : "key is required",
             },
           ],
           /**
            * Validate the key and record what it is. The account is labelled
-           * "vibe · …1f01" or "api · …1f01" so the two kinds are tellable
-           * apart in the account list, and the type is kept in metadata for
-           * the usage hook's pool choice.
+           * "vibe · …1f01", "api · …1f01" or "code · …1f01" so the kinds are
+           * tellable apart in the account list, and the type is kept in
+           * metadata for the usage hook's pool choice.
            */
           async authorize(inputs) {
             const key = String(inputs?.apiKey ?? inputs?.key ?? "").trim();

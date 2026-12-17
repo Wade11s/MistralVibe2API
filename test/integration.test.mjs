@@ -110,6 +110,21 @@ function startMockMistral() {
                 label: "GLM 5.3 Flash (Vibe Free)",
                 max_context_length: 262144,
               },
+              // a preview listed for every key (live catalog, 2026-12-18)
+              {
+                id: "mistral-5-0-flash",
+                label: "Mistral 5 Flash (Preview)",
+                max_context_length: 1048576,
+                parameters: { reasoning: ["low", "high", "max"] },
+                capabilities: { completion_chat: true, function_calling: true, vision: true },
+              },
+              // listed, but locked behind a higher plan for this key
+              {
+                id: "mistral-large-4-0",
+                label: "Mistral Large 4",
+                max_context_length: 1048576,
+                requires: { kind: "higher_plan" },
+              },
             ],
           })
         );
@@ -216,6 +231,12 @@ test("a Vibe key signs in, chats through the loader, and reads its pool", async 
     assert.deepEqual(models["deepseek-v4-1-flash-1017"].modalities, { input: ["text", "image"] });
     assert.equal(models["mistral-vibe-cli-latest"].limit.context, 262144);
     assert.deepEqual(models["mistral-vibe-cli-latest"].modalities, { input: ["text", "image"] });
+    // a model the plan does not include is listed by the catalog, locked: the
+    // plugin leaves it out, as the CLI leaves it out of what it runs
+    assert.equal(models["mistral-large-4-0"], undefined);
+    // a preview the catalog lists: its label and the catalog's own facts
+    assert.equal(models["mistral-5-0-flash"].name, "Mistral 5 Flash (Preview)");
+    assert.equal(models["mistral-5-0-flash"].reasoning, true);
     assert.ok(mock.received.some((r) => r.url === "/v1/model-catalog?surface=vibe-code"));
     assert.ok(mock.received.some((r) => r.url === "/v1/models"));
 
@@ -313,7 +334,7 @@ test("a Vibe key signs in, chats through the loader, and reads its pool", async 
     // the full CLI attribution: the plan label whoami gave at login, the
     // CLI's version, the platform, the session shared by the whole chat
     assert.equal(tooledBody.metadata.user_plan, "Pro");
-    assert.equal(tooledBody.metadata.version, "3.1.5");
+    assert.equal(tooledBody.metadata.version, "3.2.4");
     assert.equal(tooledBody.metadata.agent_entrypoint, "cli");
     assert.equal(tooledBody.metadata.call_type, "main_call");
     assert.match(tooledBody.metadata.session_id, /^[0-9a-f-]{36}$/);

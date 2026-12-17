@@ -287,6 +287,26 @@ test("authorize labels an API key differently", async () => {
   }
 });
 
+test("authorize labels a Mistral Code key as neither allowance", async () => {
+  // whoami's third plan_type: keys of Mistral Code, the legacy Enterprise
+  // coding-assistant seats. Not a Vibe key, so it must not be labelled one.
+  const mock = await startAccountMock({ planType: "MISTRAL_CODE", planName: "E" });
+
+  try {
+    const hooks = await plugin.server({ client: mockClient }, {
+      consoleBase: `http://127.0.0.1:${mock.port}`,
+    });
+    const result = await hooks.auth.methods[0].authorize({ apiKey: "codekey" });
+    assert.equal(result.type, "success");
+    assert.equal(result.accountId, "code · …ekey");
+    assert.equal(result.metadata.keyType, "code");
+    assert.equal(result.metadata.planType, "MISTRAL_CODE");
+    assert.equal(result.metadata.planName, "E");
+  } finally {
+    mock.server.close();
+  }
+});
+
 test("authorize refuses a key Mistral rejects", async () => {
   const refused = http.createServer((req, res) => {
     req.resume();
@@ -378,6 +398,34 @@ test("an account that predates key typing is recognised and written back", async
     const whoamiCalls = mock.seen.filter((r) => r.url === "/api/vibe/whoami").length;
     assert.equal(whoamiCalls, 1, "whoami is asked once per key, not once per read");
     assert.ok(mock.seen.length >= seenBefore);
+  } finally {
+    mock.server.close();
+  }
+});
+
+test("a typed Mistral Code account is final: whoami is not asked again", async () => {
+  const mock = await startAccountMock({ planType: "MISTRAL_CODE" });
+
+  try {
+    const client = recordingClient({
+      type: "api",
+      key: "codekey",
+      metadata: { keyType: "code" },
+    });
+    const hooks = await plugin.server({ client }, {
+      upstreamBase: `http://127.0.0.1:${mock.port}/v1`,
+      consoleBase: `http://127.0.0.1:${mock.port}`,
+    });
+    const usage = await hooks.auth.usage(async () => client.stored);
+    assert.equal(usage.plan, "INDIVIDUAL · code key");
+    assert.equal(client.sets.length, 0, "a stored type needs no write-back");
+    assert.equal(
+      mock.seen.filter((r) => r.url === "/api/vibe/whoami").length,
+      0,
+      "whoami is not asked again"
+    );
+    // counted like an untyped key, on the Vibe pool, so the account still serves
+    assert.equal(usage.windows[0].aside, false);
   } finally {
     mock.server.close();
   }
@@ -485,7 +533,7 @@ test("usage hook stays empty without a usageUrl", async () => {
  * A mock serving whoami (console) and the billing endpoints (api), with the
  * whoami plan_type and the budget shape configurable.
  */
-function startAccountMock({ planType = "CHAT", budget = true } = {}) {
+function startAccountMock({ planType = "CHAT", planName = "INDIVIDUAL", budget = true } = {}) {
   const seen = [];
   const server = http.createServer((req, res) => {
     const chunks = [];
@@ -494,7 +542,7 @@ function startAccountMock({ planType = "CHAT", budget = true } = {}) {
       seen.push({ url: req.url, headers: req.headers });
       if (req.url === "/api/vibe/whoami") {
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ plan_type: planType, plan_name: "INDIVIDUAL" }));
+        res.end(JSON.stringify({ plan_type: planType, plan_name: planName }));
         return;
       }
       if (req.url === "/v1/billing/subscription") {

@@ -11,7 +11,10 @@ import { MODELS, MODEL_PRICES } from "../src/core.mjs";
 
 test("the Vibe CLI's wire names are in the catalog", () => {
   // The harness LocalModelRoute default and its utility routes: these are the
-  // names the official client sends, so the proxy must offer them.
+  // names the official client sends, so the proxy must offer them. Since
+  // 3.2.2 `mistral-vibe-cli-latest` / `-with-tools` name whatever the plan's
+  // catalog maps them to (Medium 3.5 up to 3.1.5); `-fast` is still the
+  // utility model the CLI sends.
   for (const id of [
     "mistral-vibe-cli-latest",
     "mistral-vibe-cli-with-tools",
@@ -59,4 +62,18 @@ test("every catalog model has limits and a tool flag", () => {
     );
     assert.equal(typeof model.tool_call, "boolean", `${id} declares tool_call`);
   }
+});
+
+test("the CLI's default model and the hosted lineup are priced as published", () => {
+  // docs.mistral.ai/inference/pricing, read 2026-12-17 (USD per million
+  // tokens, standard tier). GLM 5.4 joined the lineup on 2026-12-02 at the
+  // GLM 5.3 rates; Large 4 is the CLI's built-in default.
+  assert.deepEqual(MODEL_PRICES["mistral-large-4-0"], { input: 0.7, cachedInput: 0.07, output: 2.1 });
+  assert.deepEqual(MODEL_PRICES["zai-glm-5-4"], { input: 1.4, cachedInput: 0.14, output: 4.4 });
+  assert.deepEqual(MODEL_PRICES["zai-glm-5-3"], { input: 1.4, cachedInput: 0.14, output: 4.4 });
+  assert.deepEqual(MODEL_PRICES["deepseek-v4-1-flash-1017"], {
+    input: 0.3,
+    cachedInput: 0.007,
+    output: 1.2,
+  });
 });

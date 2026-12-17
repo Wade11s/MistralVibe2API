@@ -7,16 +7,26 @@
  *
  *   MISTRAL_API_KEY=mstrl_... node --test test/live.test.mjs
  *
+ * or, for every key in `.env.local` (git-ignored; see .env.local.example),
+ * one run per key with the output redacted:
+ *
+ *   npm run test:live
+ *
+ * The suite reads the kind of key off whoami and adapts, so this one file
+ * serves a Vibe key (the Vibe allowance) and an API key (the API allowance).
+ *
  * They cover the things mocks cannot: the Vibe-surface model names, the
  * billing endpoints, automatic prompt caching, and the plugin's usage hook
  * reading real data.
  *
  * Model availability depends on the key's plan and the caller's region: a
  * paid key reaches the full catalog, a Free-plan key only the *-vibe-free
- * variants, and some hosted models are region-locked. So the chat model is
- * picked at run time from what the key can actually list, and assertions
- * that need a capability the chosen model lacks (a published price, cache
- * reporting) skip with a reason instead of failing.
+ * variants, and some hosted models are region-locked. The CLI has not built
+ * Mistral Medium 3.5 in since 3.2.2 and is phasing it out, though on
+ * 2026-12-18 a Pro Vibe key still got 200 from its wire name. So the chat
+ * model is picked at run time from what the key can actually use, and
+ * assertions that need a capability the chosen model lacks (a published
+ * price, cache reporting) skip with a reason instead of failing.
  */
 
 import assert from "node:assert/strict";
@@ -37,13 +47,19 @@ import { splitDeltaContent } from "../src/anthropic.mjs";
 
 const API_KEY = process.env.MISTRAL_API_KEY || process.env.VIBE_API_KEY;
 const BASE = (process.env.MISTRAL_UPSTREAM_BASE ?? UPSTREAM_BASE).replace(/\/+$/, "");
-/** Models the regression prefers, most widely available first. */
+/**
+ * Models the regression prefers: the CLI's built-in default first (Mistral
+ * Large 4, vibe_schema.py DEFAULT_ACTIVE_MODEL_CONFIG in 3.1.5 and 3.2.4
+ * alike), then the hosted lineup, the Free-plan variant last. The old default
+ * wire name `mistral-vibe-cli-latest` is not among them: it names Mistral
+ * Medium 3.5, which the CLI is phasing out — fine to call while a plan still
+ * runs it, not a model to lean the regression on.
+ */
 const MODEL_PREFERENCE = [
-  "zai-glm-5-3-flash-vibe-free", // Free-plan Vibe keys: the only GLM Flash they may use
-  "zai-glm-5-3-flash",
-  "deepseek-v4-1-flash-1017",
   "mistral-large-4-0",
-  "mistral-vibe-cli-latest", // the CLI default wire name; every key reaches it
+  "deepseek-v4-1-flash-1017",
+  "zai-glm-5-3-flash",
+  "zai-glm-5-3-flash-vibe-free", // Free-plan Vibe keys: the only GLM Flash they may use
 ];
 const live = { skip: !API_KEY };
 
@@ -94,7 +110,8 @@ async function ensureSetup() {
       break;
     }
   }
-  model = model ?? MODEL_PREFERENCE[MODEL_PREFERENCE.length - 1];
+  // Nothing answered: the first preference is reported, the CLI's default.
+  model = model ?? MODEL_PREFERENCE[0];
 
   setupCache = {
     liveIds,
@@ -133,23 +150,45 @@ function completionText(message) {
 test("models endpoint answers with the key", live, async () => {
   const { liveIds } = await ensureSetup();
   assert.ok(liveIds.length > 0, `model list present (${liveIds.length} ids)`);
-  // the CLI's own default wire name must be there: it is what the proxy
-  // forwards by default, and it is the one model every key can reach
+  // The CLI's built-in default is listed for the key — or, on a plan that
+  // lists the retired Medium 3.5's wire name in its place, that name.
+  const cliDefault = ["mistral-large-4-0", "mistral-vibe-cli-latest"].filter((id) =>
+    liveIds.includes(id)
+  );
   assert.ok(
-    liveIds.includes("mistral-vibe-cli-latest"),
-    `mistral-vibe-cli-latest is available to this key (saw: ${liveIds.slice(0, 12).join(", ")}…)`
+    cliDefault.length > 0,
+    `the CLI's default model is available to this key (saw: ${liveIds.slice(0, 12).join(", ")}…)`
   );
 });
-test("Vibe-surface model names route on the Vibe surface", live, async () => {
-  for (const model of ["mistral-vibe-cli-latest", "mistral-vibe-cli-fast"]) {
-    const { status, json } = await chat({
-      model,
-      messages: [{ role: "user", content: "Reply with exactly: OK" }],
-      max_tokens: 16,
-    });
-    assert.equal(status, 200, `${model} answered 200`);
-    assert.ok(completionText(json?.choices?.[0]?.message), `${model} returned content`);
+test("Vibe-surface model names route on the Vibe surface", live, async (t) => {
+  // `mistral-vibe-cli-fast` is the utility model the CLI sends for titles,
+  // narration and availability probes, in 3.2.4 as in 3.1.5: it must answer.
+  const fast = await chat({
+    model: "mistral-vibe-cli-fast",
+    messages: [{ role: "user", content: "Reply with exactly: OK" }],
+    max_tokens: 16,
+  });
+  assert.equal(fast.status, 200, `mistral-vibe-cli-fast answered 200`);
+  assert.ok(completionText(fast.json?.choices?.[0]?.message), "mistral-vibe-cli-fast returned content");
+
+  // `mistral-vibe-cli-latest` names Mistral Medium 3.5, which the CLI is
+  // phasing out (no longer built in since 3.2.2). On 2026-12-18 a Pro Vibe
+  // key still got 200 from the wire name; on a plan that no longer runs the
+  // model the request is refused, and the wire name proves nothing either
+  // way there: skip, with the answer.
+  const latest = await chat({
+    model: "mistral-vibe-cli-latest",
+    messages: [{ role: "user", content: "Reply with exactly: OK" }],
+    max_tokens: 16,
+  });
+  if (latest.status === 403 || latest.status === 404) {
+    t.skip(
+      `this key's plan does not run mistral-vibe-cli-latest (${latest.status}: ${JSON.stringify(latest.json).slice(0, 200)})`
+    );
+    return;
   }
+  assert.equal(latest.status, 200, "mistral-vibe-cli-latest answered 200");
+  assert.ok(completionText(latest.json?.choices?.[0]?.message), "mistral-vibe-cli-latest returned content");
 });
 
 test("a chat completion reports full usage details", live, async () => {
@@ -331,7 +370,7 @@ test("the Vibe CLI fingerprint is what we send", live, async () => {
   assert.equal(jsonHeaders.get("accept"), "application/json");
 });
 
-/**usage_percentage of both pools, or null when /budget is unreadable. */
+/** usage_percentage of both pools, or null when /budget is unreadable. */
 async function readPools() {
   const { budget } = await fetchBilling(API_KEY, { upstreamBase: BASE });
   if (!budget?.vibe_budget || !budget?.api_budget) return null;
